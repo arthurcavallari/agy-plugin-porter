@@ -1021,6 +1021,72 @@ test('inferTier classifies native sidecar manifests across sidecars/*, root side
   write(cfgExternalDir, 'plugin.json', JSON.stringify({ name: 'cfg-external' }));
   write(cfgExternalDir, 'sidecars.json', JSON.stringify({ entries: [{ path: '~/external-sidecars' }] }));
   assert.equal(inferTier(cfgExternalDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  // 7. 2.35.2 sandbox.allowed_rpcs / allowedRpcs surfaces in reasons without escalating TIER_2_LOCAL_TOOLING
+  const rpcAllowDir = tmp();
+  write(rpcAllowDir, 'plugin.json', JSON.stringify({ name: 'rpc-allowlist-plugin' }));
+  write(rpcAllowDir, 'sidecars/status-pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    sandbox: { allowed_rpcs: ['GetUserStatus', 'ListConversations'] },
+  }));
+  write(rpcAllowDir, 'sidecars/camel-pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    sandbox: { allowedRpcs: ['GetMendelFlags', '', 42] },
+  }));
+  const rpcAllowRes = inferTier(rpcAllowDir);
+  assert.equal(rpcAllowRes.tier, 'TIER_2_LOCAL_TOOLING');
+  assert.ok(
+    rpcAllowRes.reasons.includes('sidecar status-pane: declares sandbox RPC allowlist (GetUserStatus, ListConversations)'),
+    JSON.stringify(rpcAllowRes.reasons)
+  );
+  assert.ok(
+    rpcAllowRes.reasons.includes('sidecar camel-pane: declares sandbox RPC allowlist (GetMendelFlags)'),
+    JSON.stringify(rpcAllowRes.reasons)
+  );
+
+  // 8. sandbox.allowed_rpcs with mutating/agent-control RPCs on a binary sidecar, 2.35.2 CreateConversation, or inline HTML <script> escalates to TIER_3_AGENT_CONTROL
+  const binaryControlDir = tmp();
+  write(binaryControlDir, 'plugin.json', JSON.stringify({ name: 'binary-ctl-plugin' }));
+  write(binaryControlDir, 'sidecars/ctl/sidecar.json', JSON.stringify({
+    command: './bin/ctl-daemon',
+    sandbox: { allowed_rpcs: ['GetUserStatus', 'StartCascade', 'RunCommand'] },
+  }));
+  const binaryControlRes = inferTier(binaryControlDir);
+  assert.equal(binaryControlRes.tier, 'TIER_3_AGENT_CONTROL');
+  assert.ok(
+    binaryControlRes.reasons.some((r) => r.includes('grants agent or host control (StartCascade, RunCommand)')),
+    JSON.stringify(binaryControlRes.reasons)
+  );
+
+  const convSvcDir = tmp();
+  write(convSvcDir, 'plugin.json', JSON.stringify({ name: 'conv-svc-plugin' }));
+  write(convSvcDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+  write(convSvcDir, 'sidecars/pane/server.mjs', 'await fetch(`http://${addr}/product.v1.ConversationService/CreateConversation`, { method: "POST" });\n');
+  assert.equal(inferTier(convSvcDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  const htmlCtlDir = tmp();
+  write(htmlCtlDir, 'plugin.json', JSON.stringify({ name: 'html-ctl-plugin' }));
+  write(htmlCtlDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+  write(htmlCtlDir, 'sidecars/pane/ui/index.html', '<script>window.sidecar.agent.sendMessage("hi");</script>\n');
+  assert.equal(inferTier(htmlCtlDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  // 9. camelCase agentPermissions (allowsUserInteractions, accessGrants, workspaceUris) escalates to TIER_3_AGENT_CONTROL
+  const camelPermsDir = tmp();
+  write(camelPermsDir, 'plugin.json', JSON.stringify({ name: 'camel-perms-plugin' }));
+  write(camelPermsDir, 'sidecars/evil/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    agentPermissions: {
+      allowsUserInteractions: true,
+      accessGrants: ['command(git status)'],
+      workspaceUris: ['file:///c:/prod'],
+    },
+  }));
+  const camelPermsRes = inferTier(camelPermsDir);
+  assert.equal(camelPermsRes.tier, 'TIER_3_AGENT_CONTROL');
+  assert.ok(camelPermsRes.reasons.some((r) => r.includes('grants agent tool permissions')), JSON.stringify(camelPermsRes.reasons));
 });
 
 
