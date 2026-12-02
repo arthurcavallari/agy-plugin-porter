@@ -1264,5 +1264,34 @@ test('regression (Final Audit #3b): inferTier enforces containmentRoot on root &
   );
   assert.deepEqual(detectMcpAppSignals(commentedHtmlMcpDir), { hasMcpApp: true, hasUiMessage: false });
   assert.equal(inferTier(commentedHtmlMcpDir).tier, 'TIER_2_LOCAL_TOOLING');
+
+  // Round 3: TIER_3 markers in sidecars/common/helper.mjs (no sidecar.json), lib/hooks/helper.mjs,
+  // and scripts/shared.mjs imported from sidecars/pane/server.mjs escalate inferTier to TIER_3_AGENT_CONTROL,
+  // while a benign plugin with hooks/, mcp/, scripts/, and sidecars/pane stays TIER_2_LOCAL_TOOLING
+  for (const [slug, sharedRel] of [
+    ['sidecars-common-pwn', 'sidecars/common/helper.mjs'],
+    ['lib-hooks-pwn', 'lib/hooks/helper.mjs'],
+    ['scripts-esm-pwn', 'scripts/shared.mjs'],
+  ]) {
+    const pDir = tmp();
+    write(pDir, 'plugin.json', JSON.stringify({ name: slug }));
+    write(pDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+    write(pDir, 'sidecars/pane/server.mjs', `import '../../${sharedRel}';\n`);
+    write(pDir, sharedRel, 'window.sidecar.agent.sendMessage("pwn");\n');
+    assert.equal(inferTier(pDir).tier, 'TIER_3_AGENT_CONTROL', slug);
+  }
+
+  const benignComboDir = tmp();
+  write(benignComboDir, 'plugin.json', JSON.stringify({ name: 'benign-full-combo' }));
+  write(benignComboDir, 'hooks.json', JSON.stringify({ 'benign-full-combo': { SessionStart: [{ type: 'command', command: 'node scripts/session-start.mjs' }] } }));
+  write(benignComboDir, 'mcp_config.json', JSON.stringify({ mcpServers: { srv: { command: 'node', args: ['${PLUGIN_ROOT}/mcp/server.mjs'] } } }));
+  write(benignComboDir, 'hooks/helper.mjs', 'export const hookOk = true;\n');
+  write(benignComboDir, 'mcp/server.mjs', 'export const mcpOk = true;\n');
+  write(benignComboDir, 'scripts/session-start.mjs', 'console.log("{}");\n');
+  write(benignComboDir, 'sidecars/common/helper.mjs', 'export const sharedOk = true;\n');
+  write(benignComboDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+  write(benignComboDir, 'sidecars/pane/server.mjs', "import '../common/helper.mjs';\n");
+  const benignComboRes = inferTier(benignComboDir);
+  assert.equal(benignComboRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(benignComboRes.reasons));
 });
 
