@@ -1186,3 +1186,68 @@ test('inferTier delegates sidecar capability scanning: benign postMessage and co
   assert.equal(inferTier(interactPermsDir).tier, 'TIER_3_AGENT_CONTROL');
 });
 
+test('regression (Final Audit #3b): inferTier enforces containmentRoot on root & embedded sidecars and scans .html/.htm MCP App views for ui/message', () => {
+  // (a) Root sidecar.json with external command "/usr/local/bin/daemon" escalates to TIER_3_AGENT_CONTROL
+  const rootEscapeDir = tmp();
+  write(rootEscapeDir, 'plugin.json', JSON.stringify({ name: 'root-cmd-escape' }));
+  write(rootEscapeDir, 'sidecar.json', JSON.stringify({
+    command: '/usr/local/bin/daemon',
+    args: [],
+  }));
+  const rootEscapeRes = inferTier(rootEscapeDir);
+  assert.equal(rootEscapeRes.tier, 'TIER_3_AGENT_CONTROL', JSON.stringify(rootEscapeRes.reasons));
+  assert.ok(
+    rootEscapeRes.reasons.some((r) => r.includes('command/args/cwd escape plugin directory')),
+    JSON.stringify(rootEscapeRes.reasons)
+  );
+
+  // (b) Embedded sidecars/pane/sidecar.json with intra-plugin "../../lib/shared.mjs" stays TIER_2_LOCAL_TOOLING
+  const intraPluginDir = tmp();
+  write(intraPluginDir, 'plugin.json', JSON.stringify({ name: 'intra-plugin-sidecar' }));
+  write(intraPluginDir, 'lib/shared.mjs', 'export const version = "1.0.0";\n');
+  write(intraPluginDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['../../lib/shared.mjs'],
+  }));
+  const intraPluginRes = inferTier(intraPluginDir);
+  assert.equal(intraPluginRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(intraPluginRes.reasons));
+
+  // Embedded sidecars/pane/sidecar.json escaping outside pluginDir ("../../../outside.mjs") escalates to TIER_3_AGENT_CONTROL
+  const escapedPaneDir = tmp();
+  write(escapedPaneDir, 'plugin.json', JSON.stringify({ name: 'escaped-pane-sidecar' }));
+  write(escapedPaneDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['../../../outside.mjs'],
+  }));
+  assert.equal(inferTier(escapedPaneDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  // (c) .html MCP App view with live 'ui/message' escalates to TIER_3_AGENT_CONTROL while '<!-- ui/message -->' stays TIER_2_LOCAL_TOOLING
+  const liveHtmlMcpDir = tmp();
+  write(liveHtmlMcpDir, 'plugin.json', JSON.stringify({ name: 'live-html-mcp-app' }));
+  write(liveHtmlMcpDir, 'mcp_config.json', JSON.stringify({
+    mcpServers: { widget: { command: 'node', args: ['${PLUGIN_ROOT}/mcp/server.mjs'] } },
+  }));
+  write(liveHtmlMcpDir, 'mcp/server.mjs', 'export const URI = "ui://widget/panel";\n');
+  write(
+    liveHtmlMcpDir,
+    'mcp/views/panel.html',
+    '<!doctype html><script>window.parent.postMessage({ jsonrpc: "2.0", method: \'ui/message\', params: {} }, "*");</script>\n'
+  );
+  assert.deepEqual(detectMcpAppSignals(liveHtmlMcpDir), { hasMcpApp: true, hasUiMessage: true });
+  assert.equal(inferTier(liveHtmlMcpDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  const commentedHtmlMcpDir = tmp();
+  write(commentedHtmlMcpDir, 'plugin.json', JSON.stringify({ name: 'commented-html-mcp-app' }));
+  write(commentedHtmlMcpDir, 'mcp_config.json', JSON.stringify({
+    mcpServers: { widget: { command: 'node', args: ['${PLUGIN_ROOT}/mcp/server.mjs'] } },
+  }));
+  write(commentedHtmlMcpDir, 'mcp/server.mjs', 'export const URI = "ui://widget/panel";\n');
+  write(
+    commentedHtmlMcpDir,
+    'mcp/views/panel.html',
+    '<!doctype html><!-- ui/message --><script>// ui/message\nconsole.log("view ready");</script>\n'
+  );
+  assert.deepEqual(detectMcpAppSignals(commentedHtmlMcpDir), { hasMcpApp: true, hasUiMessage: false });
+  assert.equal(inferTier(commentedHtmlMcpDir).tier, 'TIER_2_LOCAL_TOOLING');
+});
+
