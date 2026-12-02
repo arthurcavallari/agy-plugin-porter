@@ -11,7 +11,7 @@ import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
@@ -22,9 +22,20 @@ const run = (cmd, cwd) =>
 
 try {
   const [{ filename }] = JSON.parse(run(`npm pack --json --pack-destination "${work}"`, ROOT));
+  const localKitDir = join(ROOT, 'node_modules', 'antigravity-sidecar-kit');
+  let overrides;
+  if (existsSync(join(localKitDir, 'package.json'))) {
+    const [{ filename: kitFilename }] = JSON.parse(
+      run(`npm pack --ignore-scripts --json --pack-destination "${work}"`, localKitDir)
+    );
+    overrides = { 'antigravity-sidecar-kit': pathToFileURL(join(work, kitFilename)).href };
+  }
   const app = join(work, 'app');
   mkdirSync(app);
-  writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'smoke', private: true, type: 'module' }));
+  writeFileSync(
+    join(app, 'package.json'),
+    JSON.stringify({ name: 'smoke', private: true, type: 'module', ...(overrides ? { overrides } : {}) })
+  );
   run(`npm install --no-audit --no-fund "${join(work, filename)}"`, app);
 
   const installed = join(app, 'node_modules', pkg.name);

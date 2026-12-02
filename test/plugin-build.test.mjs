@@ -96,7 +96,8 @@ test('PRT-12: package.json, package-lock.json, and bundled kit stay aligned with
   assert.equal(lock.lockfileVersion, 3);
   assert.equal(lock.version, pkg.version);
   assert.equal(lock.packages[''].version, pkg.version);
-  assert.equal(lock.packages[''].devDependencies['antigravity-sidecar-kit'], pkg.devDependencies['antigravity-sidecar-kit']);
+  assert.equal(lock.packages[''].dependencies['antigravity-sidecar-kit'], pkg.dependencies['antigravity-sidecar-kit']);
+  assert.equal(pkg.devDependencies?.['antigravity-sidecar-kit'], undefined);
   const lockedKit = lock.packages['node_modules/antigravity-sidecar-kit']?.version;
   const { dir } = buildPlugin({ outRoot: tempDir('porter-build-'), tar: false });
   const bundledKit = json(join(dir, 'node_modules', 'antigravity-sidecar-kit'), 'package.json').version;

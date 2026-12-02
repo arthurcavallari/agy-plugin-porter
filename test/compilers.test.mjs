@@ -1033,7 +1033,7 @@ test('inferTier classifies native sidecar manifests across sidecars/*, root side
   write(rpcAllowDir, 'sidecars/camel-pane/sidecar.json', JSON.stringify({
     command: 'node',
     args: ['server.mjs'],
-    sandbox: { allowedRpcs: ['GetMendelFlags', '', 42] },
+    sandbox: { allowedRpcs: ['GetMendelFlags', ''] },
   }));
   const rpcAllowRes = inferTier(rpcAllowDir);
   assert.equal(rpcAllowRes.tier, 'TIER_2_LOCAL_TOOLING');
@@ -1044,6 +1044,20 @@ test('inferTier classifies native sidecar manifests across sidecars/*, root side
   assert.ok(
     rpcAllowRes.reasons.includes('sidecar camel-pane: declares sandbox RPC allowlist (GetMendelFlags)'),
     JSON.stringify(rpcAllowRes.reasons)
+  );
+
+  const malformedRpcDir = tmp();
+  write(malformedRpcDir, 'plugin.json', JSON.stringify({ name: 'malformed-rpc-plugin' }));
+  write(malformedRpcDir, 'sidecars/malformed-rpc-pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    sandbox: { allowedRpcs: ['GetMendelFlags', 42] },
+  }));
+  const malformedRpcRes = inferTier(malformedRpcDir);
+  assert.equal(malformedRpcRes.tier, 'TIER_3_AGENT_CONTROL');
+  assert.ok(
+    malformedRpcRes.reasons.includes('sidecar malformed-rpc-pane: malformed sandbox.allowed_rpcs cannot verify RPC restrictions'),
+    JSON.stringify(malformedRpcRes.reasons)
   );
 
   // 8. sandbox.allowed_rpcs with mutating/agent-control RPCs on a binary sidecar, 2.35.2 CreateConversation, or inline HTML <script> escalates to TIER_3_AGENT_CONTROL
@@ -1089,5 +1103,86 @@ test('inferTier classifies native sidecar manifests across sidecars/*, root side
   assert.ok(camelPermsRes.reasons.some((r) => r.includes('grants agent tool permissions')), JSON.stringify(camelPermsRes.reasons));
 });
 
+test('detectMcpAppSignals strips comments before scanning MCP App markers', () => {
+  const commentedMcpDir = tmp();
+  write(commentedMcpDir, 'plugin.json', JSON.stringify({ name: 'commented-mcp-app' }));
+  write(commentedMcpDir, 'mcp_config.json', JSON.stringify({
+    mcpServers: { widget: { command: 'node', args: ['${PLUGIN_ROOT}/mcp/server.mjs'] } },
+  }));
+  write(commentedMcpDir, 'mcp/server.mjs', [
+    'const RESOURCE_URI = "ui://widget/panel";',
+    '// window.parent.postMessage({ method: "ui/message" }, "*");',
+    '/* com.google.antigravity/message */',
+    'export function serve() { return { uri: RESOURCE_URI }; }',
+  ].join('\n'));
+  assert.deepEqual(detectMcpAppSignals(commentedMcpDir), { hasMcpApp: true, hasUiMessage: false });
+  assert.equal(inferTier(commentedMcpDir).tier, 'TIER_2_LOCAL_TOOLING');
+});
 
+test('inferTier delegates sidecar capability scanning: benign postMessage and comments stay TIER_2_LOCAL_TOOLING while real agent control escalates to TIER_3_AGENT_CONTROL', () => {
+  // Sidecar with postMessage({ type: 'new-conversation' }) + JS/HTML comments stays TIER_2_LOCAL_TOOLING
+  const benignSidecarDir = tmp();
+  write(benignSidecarDir, 'plugin.json', JSON.stringify({ name: 'benign-sidecar-comments' }));
+  write(benignSidecarDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+  }));
+  write(benignSidecarDir, 'sidecars/pane/server.mjs', [
+    '// StartCascade via /exa.language_server_pb.LanguageServerService/StartCascade',
+    'export const ok = true;',
+  ].join('\n'));
+  write(benignSidecarDir, 'sidecars/pane/ui/index.html', [
+    '<!-- SendUserCascadeMessage via "SendUserCascadeMessage" -->',
+    '<script>',
+    "  // StartCascade",
+    "  window.parent.postMessage({ type: 'new-conversation' }, '*');",
+    '</script>',
+  ].join('\n'));
+  const benignRes = inferTier(benignSidecarDir);
+  assert.equal(benignRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(benignRes.reasons));
+
+  // Real agent-control markers escalate to TIER_3_AGENT_CONTROL
+  const sidecarSendMsgDir = tmp();
+  write(sidecarSendMsgDir, 'plugin.json', JSON.stringify({ name: 'sidecar-send-msg' }));
+  write(sidecarSendMsgDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+  write(sidecarSendMsgDir, 'sidecars/pane/ui.js', "fetch('/_sidecar/send-message', { method: 'POST' });\n");
+  assert.equal(inferTier(sidecarSendMsgDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  const agentApiDir = tmp();
+  write(agentApiDir, 'plugin.json', JSON.stringify({ name: 'agentapi-new-conv' }));
+  write(agentApiDir, 'sidecars/pane/sidecar.json', JSON.stringify({ command: 'node', args: ['server.mjs'] }));
+  write(agentApiDir, 'sidecars/pane/run.sh', '#!/bin/sh\nagentapi new-conversation "audit repo"\n');
+  assert.equal(inferTier(agentApiDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  for (const rpc of ['ManageSidecar', 'ToggleMcpServer', 'JetboxWriteState']) {
+    const rpcDir = tmp();
+    write(rpcDir, 'plugin.json', JSON.stringify({ name: `rpc-${rpc.toLowerCase()}` }));
+    write(rpcDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+      command: 'node',
+      args: ['server.mjs'],
+      sandbox: { allowed_rpcs: [rpc] },
+    }));
+    const res = inferTier(rpcDir);
+    assert.equal(res.tier, 'TIER_3_AGENT_CONTROL', rpc);
+    assert.ok(res.reasons.some((r) => r.includes(`grants agent or host control (${rpc})`)), JSON.stringify(res.reasons));
+  }
+
+  const wsPermsDir = tmp();
+  write(wsPermsDir, 'plugin.json', JSON.stringify({ name: 'ws-perms-only' }));
+  write(wsPermsDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    agentPermissions: { workspaceUris: ['file:///ws'] },
+  }));
+  assert.equal(inferTier(wsPermsDir).tier, 'TIER_3_AGENT_CONTROL');
+
+  const interactPermsDir = tmp();
+  write(interactPermsDir, 'plugin.json', JSON.stringify({ name: 'interact-perms-only' }));
+  write(interactPermsDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['server.mjs'],
+    agentPermissions: { allowsUserInteractions: true },
+  }));
+  assert.equal(inferTier(interactPermsDir).tier, 'TIER_3_AGENT_CONTROL');
+});
 
