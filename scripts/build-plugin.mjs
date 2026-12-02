@@ -2,7 +2,7 @@
 // Builds the porter's own Antigravity plugin: plugin/ (skill, agent, rules, hook, MCP
 // server, cockpit sidecar) plus copies of lib/, bin/ and the scripts lib/ needs, since a
 // plugin installed with agy gets no npm install. For the same reason it bundles
-// antigravity-sidecar-kit (a devDependency) into the plugin's node_modules, where the
+// antigravity-sidecar-kit into the plugin's node_modules, where lib/ and the
 // cockpit's imports resolve it. Audits the result, then packs
 // <out>/agy-plugin-porter-plugin-<version>.tgz (one top folder, as Hangar unpacks it)
 // and its .sha256.

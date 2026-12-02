@@ -72,8 +72,10 @@
     "test:pack": "node scripts/pack-smoke.mjs",
     "build:plugin": "node scripts/build-plugin.mjs"
   },
+  "dependencies": {
+    "antigravity-sidecar-kit": "^1.11.1"
+  },
   "devDependencies": {
-    "antigravity-sidecar-kit": "^1.10.1",
     "linkedom": "^0.18.15"
   }
 }
