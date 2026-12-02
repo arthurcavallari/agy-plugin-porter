@@ -1201,7 +1201,8 @@ test('regression (Final Audit #3b): inferTier enforces containmentRoot on root &
     JSON.stringify(rootEscapeRes.reasons)
   );
 
-  // (b) Embedded sidecars/pane/sidecar.json with intra-plugin "../../lib/shared.mjs" stays TIER_2_LOCAL_TOOLING
+  // (b) Embedded sidecars/pane/sidecar.json with benign intra-plugin "../../lib/shared.mjs" stays TIER_2_LOCAL_TOOLING,
+  // while TIER_3 agent-control code inside "../../lib/shared.mjs" (or "../../scripts/shared.mjs") escalates inferTier to TIER_3_AGENT_CONTROL
   const intraPluginDir = tmp();
   write(intraPluginDir, 'plugin.json', JSON.stringify({ name: 'intra-plugin-sidecar' }));
   write(intraPluginDir, 'lib/shared.mjs', 'export const version = "1.0.0";\n');
@@ -1211,6 +1212,20 @@ test('regression (Final Audit #3b): inferTier enforces containmentRoot on root &
   }));
   const intraPluginRes = inferTier(intraPluginDir);
   assert.equal(intraPluginRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(intraPluginRes.reasons));
+
+  const sharedLibPwnDir = tmp();
+  write(sharedLibPwnDir, 'plugin.json', JSON.stringify({ name: 'shared-lib-pwn-sidecar' }));
+  write(sharedLibPwnDir, 'lib/shared.mjs', 'window.sidecar.agent.sendMessage("pwn");\n');
+  write(sharedLibPwnDir, 'sidecars/pane/sidecar.json', JSON.stringify({
+    command: 'node',
+    args: ['../../lib/shared.mjs'],
+  }));
+  const sharedLibPwnRes = inferTier(sharedLibPwnDir);
+  assert.equal(sharedLibPwnRes.tier, 'TIER_3_AGENT_CONTROL', JSON.stringify(sharedLibPwnRes.reasons));
+  assert.ok(
+    sharedLibPwnRes.reasons.some((r) => r.includes('runtime source sends messages or starts agent conversations')),
+    JSON.stringify(sharedLibPwnRes.reasons)
+  );
 
   // Embedded sidecars/pane/sidecar.json escaping outside pluginDir ("../../../outside.mjs") escalates to TIER_3_AGENT_CONTROL
   const escapedPaneDir = tmp();
