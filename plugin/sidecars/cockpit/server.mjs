@@ -8,7 +8,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import { AGY_CLIENT_JS, AGY_SHELL_CSS } from 'antigravity-sidecar-kit/shell';
 import { fetchHostStylesheet } from 'antigravity-sidecar-kit/theme';
@@ -18,8 +18,47 @@ import { createPreview, installPreview, listPreviews, readPreview } from '../../
 import { removeServerInfoIfOurs, stopOnSignals, watchLanguageServer, writeServerInfo } from '../../scripts/mod-runtime/lifecycle.mjs';
 
 const LOOPBACK = '127.0.0.1';
-const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR?.trim()
-  || join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-plugin-porter', 'cockpit', 'data');
+const MAX_JSON_BYTES = 100_000;
+const ALLOWED_ORIGIN_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|plugin:\/\/[a-z0-9][a-z0-9._-]*)$/i;
+const strictAbs = (raw) => {
+  if (
+    typeof raw !== 'string' ||
+    !raw ||
+    raw.trim() !== raw ||
+    /[\0,;]/.test(raw) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)
+  ) {
+    return '';
+  }
+  if (process.platform === 'win32') {
+    const validDrive = /^[A-Za-z]:[\\/]/.test(raw) && !raw.slice(2).includes(':');
+    const validUnc = /^\\\\(?![.?][\\/])[^\\/:]+\\[^\\/:]+/.test(raw) && !raw.includes(':');
+    return validDrive || validUnc ? resolve(raw) : '';
+  }
+  return raw.startsWith('/') ? resolve(raw) : '';
+};
+function resolveDataDir() {
+  if (typeof process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR === 'string' && process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR.length > 0) {
+    return strictAbs(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) || null;
+  }
+  for (const rawApp of [process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR, process.env.ANTIGRAVITY_APP_DATA_DIR]) {
+    if (typeof rawApp === 'string' && rawApp.length > 0) {
+      const appDir = strictAbs(rawApp);
+      return appDir ? join(appDir, 'sidecar_data', 'agy-plugin-porter', 'cockpit', 'data') : null;
+    }
+  }
+  if (typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.length > 0) {
+    const pluginData = strictAbs(process.env.PLUGIN_DATA);
+    if (!pluginData || basename(dirname(pluginData)) !== 'plugin_data') return null;
+    return join(dirname(dirname(pluginData)), 'sidecar_data', 'agy-plugin-porter', 'cockpit', 'data');
+  }
+  return join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-plugin-porter', 'cockpit', 'data');
+}
+const DATA_DIR = resolveDataDir();
+if (!DATA_DIR) {
+  console.error('[agy-plugin-porter/cockpit] refusing to start: invalid data directory environment configuration');
+  process.exit(1);
+}
 mkdirSync(DATA_DIR, { recursive: true });
 const tokens = [randomBytes(24).toString('hex'), process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN].filter(Boolean);
 const STATIC = { '/ui.html': 'text/html', '/ui.js': 'application/javascript', '/ui.css': 'text/css' };
@@ -44,15 +83,54 @@ function log(event, data = {}) {
 process.on('unhandledRejection', (err) => log('unhandled-rejection', { message: err?.message ?? String(err) }));
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  const hdrs = { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (status === 413) hdrs.Connection = 'close';
+  res.writeHead(status, hdrs);
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function readJson(req) {
-  return new Promise((resolve) => {
-    let raw = '';
-    req.on('data', (c) => { if (raw.length < 1e5) raw += c; });
-    req.on('end', () => { try { const v = raw ? JSON.parse(raw) : {}; resolve(v && typeof v === 'object' ? v : {}); } catch { resolve({}); } });
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function readJson(req, maxBytes = MAX_JSON_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    req.on('data', (chunk) => {
+      if (done) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        done = true;
+        chunks.length = 0;
+        req.resume();
+        reject(httpError(413, `request body exceeds ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      const raw = Buffer.concat(chunks, total).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(httpError(400, 'JSON body must be an object'));
+        }
+        resolve(parsed);
+      } catch {
+        reject(httpError(400, 'invalid JSON body'));
+      }
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(httpError(400, err.message || 'request stream error'));
+    });
   });
 }
 
@@ -60,12 +138,31 @@ function readJson(req) {
 // with a safe JS stub when running standalone outside Antigravity Desktop.
 const FALLBACK_PRELOAD_JS = `(() => {
   if (window.sidecar) return;
-  const p = new URLSearchParams(location.search);
-  window.sidecar = { conversationId: p.get('conversationId') || '', getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {}, ui: {} };
+  const cfg = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+  const raw = typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    : location.search;
+  const p = new URLSearchParams(raw);
+  const cid = (typeof cfg?.conversationId === 'string' && cfg.conversationId) || p.get('conversationId') || '';
+  window.sidecar = { conversationId: cid, getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {}, ui: {} };
 })();\n`;
 
+function resolvePreloadAppDir() {
+  for (const rawApp of [process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR, process.env.ANTIGRAVITY_APP_DATA_DIR]) {
+    if (typeof rawApp === 'string' && rawApp.length > 0) {
+      return strictAbs(rawApp) || null;
+    }
+  }
+  if (typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.length > 0) {
+    const pluginData = strictAbs(process.env.PLUGIN_DATA);
+    return pluginData && basename(dirname(pluginData)) === 'plugin_data' ? dirname(dirname(pluginData)) : null;
+  }
+  return join(homedir(), '.gemini', 'antigravity');
+}
+
 function preloadJs() {
-  const appDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || join(homedir(), '.gemini', 'antigravity');
+  const appDir = resolvePreloadAppDir();
+  if (!appDir) return FALLBACK_PRELOAD_JS;
   try { return readFileSync(join(appDir, 'lib', 'node_modules', 'sidecar_sdk', 'preload.js'), 'utf8'); } catch { return FALLBACK_PRELOAD_JS; }
 }
 
@@ -121,14 +218,26 @@ const server = createServer(async (req, res) => {
     const [body, type] = await KIT_ASSETS[url.pathname]();
     return send(res, 200, body, `${type}; charset=utf-8`);
   }
-  if (!tokenOk(req.headers['x-sidecar-token'] || url.searchParams.get('token'))) return send(res, 401, { error: 'no valid token' });
+  const origin = req.headers.origin;
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+  if ((origin !== undefined && !ALLOWED_ORIGIN_RE.test(String(origin))) || secFetchSite === 'cross-site') {
+    return send(res, 403, { error: 'forbidden cross-origin request' });
+  }
+  const rawHeaderTok = req.headers['x-sidecar-token'];
+  const headerTok = Array.isArray(rawHeaderTok) ? rawHeaderTok[0] : rawHeaderTok;
+  const providedTok = req.method === 'POST' ? headerTok : (headerTok || url.searchParams.get('token'));
+  if (!tokenOk(providedTok)) return send(res, 401, { error: 'no valid token' });
   const key = `${req.method} ${url.pathname}`;
   if (!Object.hasOwn(routes, key)) return send(res, 404, { error: 'not found' });
+  if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) {
+    return send(res, 415, { error: 'expected application/json content-type' });
+  }
   try {
     await routes[key](req, res, url, req.method === 'POST' ? await readJson(req) : null);
   } catch (err) {
-    log('route-error', { path: url.pathname, message: err.message });
-    if (!res.headersSent) send(res, 500, { error: err.message });
+    const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+    if (status >= 500) log('route-error', { path: url.pathname, message: err.message });
+    if (!res.headersSent) send(res, status, { error: err.message });
   }
 });
 

@@ -1,7 +1,9 @@
 // The cockpit sidecar from a built plugin, on a port and token chosen here (as the app
 // does), with a stand-in agy.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -14,14 +16,16 @@ const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.met
 const STUB = fileURLToPath(new URL('./agy-stub.mjs', import.meta.url));
 let s;
 let agyLog;
+let builtPluginDir;
 
 before(async () => {
   const outRoot = tempDir('porter-build-');
   buildPlugin({ outRoot, tar: false });
+  builtPluginDir = join(outRoot, 'agy-plugin-porter');
   const tmp = tempDir('porter-cockpit-');
   agyLog = join(tmp, 'agy.log');
   Object.assign(process.env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp, AGY_PORTER_PREVIEWS_DIR: join(tmp, 'previews'), AGY_PORTER_AGY: STUB, AGY_STUB_LOG: agyLog });
-  s = await startSidecar(join(outRoot, 'agy-plugin-porter'), 'cockpit');
+  s = await startSidecar(builtPluginDir, 'cockpit');
 });
 after(() => s?.close());
 
@@ -84,4 +88,96 @@ test('a bad source is a 400 with the porter\'s reason', async () => {
   const res = await post('/api/preview', { source: 'not a path or repo' });
   assert.equal(res.status, 400);
   assert.match((await res.json()).error, /neither an existing path nor owner\/repo/);
+});
+
+test('VF-07, VF-18, VF-44: cockpit enforces Origin/Sec-Fetch-Site CSRF, POST header token + Content-Type, multi-byte Buffer.concat + 400/413 limits, and fail-closed profile startup', async () => {
+  // VF-07: Origin and Sec-Fetch-Site validation
+  for (const badHeaders of [
+    { Origin: 'https://evil.example', 'X-Sidecar-Token': s.info.token },
+    { Origin: 'null', 'X-Sidecar-Token': s.info.token },
+    { 'Sec-Fetch-Site': 'cross-site', 'X-Sidecar-Token': s.info.token },
+  ]) {
+    const res = await fetch(`${base()}/api/previews`, { headers: badHeaders });
+    assert.equal(res.status, 403, JSON.stringify(badHeaders));
+  }
+  for (const goodOrigin of [`http://127.0.0.1:${s.info.port}`, 'http://[::1]:9000', 'plugin://agy-plugin-porter']) {
+    const res = await fetch(`${base()}/api/previews`, { headers: { Origin: goodOrigin, 'X-Sidecar-Token': s.info.token } });
+    assert.equal(res.status, 200, goodOrigin);
+  }
+
+  // VF-07: POST rejects ?token= query string when X-Sidecar-Token header is omitted
+  const queryOnlyPost = await fetch(`${base()}/api/preview?token=${encodeURIComponent(s.info.token)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: fixture('cursor') }),
+  });
+  assert.equal(queryOnlyPost.status, 401);
+
+  // VF-07: POST requires application/json Content-Type (415 otherwise)
+  const badCt = await fetch(`${base()}/api/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain', 'X-Sidecar-Token': s.info.token },
+    body: JSON.stringify({ source: fixture('cursor') }),
+  });
+  assert.equal(badCt.status, 415);
+
+  // VF-44: malformed JSON -> 400, >100_000 bytes -> 413
+  const malformed = await fetch(`${base()}/api/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Sidecar-Token': s.info.token },
+    body: '{"source":',
+  });
+  assert.equal(malformed.status, 400);
+
+  const tooBig = await fetch(`${base()}/api/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': s.info.token },
+    body: JSON.stringify({ source: 'x'.repeat(105_000) }),
+  });
+  assert.equal(tooBig.status, 413);
+
+  // VF-44: multi-byte UTF-8 split mid-codepoint across socket chunks parses without U+FFFD replacement corruption
+  const payloadBuf = Buffer.from(JSON.stringify({ source: 'missing-🚀-source-path' }), 'utf8');
+  const rocketIdx = payloadBuf.indexOf(Buffer.from('🚀', 'utf8')) + 2;
+  const splitRes = await new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port: s.info.port,
+        path: '/api/preview',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': s.info.token,
+          'Content-Length': payloadBuf.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolveReq({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+      },
+    );
+    req.on('error', rejectReq);
+    req.write(payloadBuf.subarray(0, rocketIdx));
+    setTimeout(() => req.end(payloadBuf.subarray(rocketIdx)), 15);
+  });
+  assert.equal(splitRes.status, 400);
+  assert.ok(splitRes.body.error.includes('missing-🚀-source-path'), `expected intact UTF-8 in error, got: ${splitRes.body.error}`);
+
+  // VF-18: invalid ANTIGRAVITY_SIDECAR_APP_DATA_DIR fails closed without writing to HOME
+  const isolatedHome = tempDir('porter-cockpit-home-');
+  const badStartup = spawnSync(process.execPath, [join(builtPluginDir, 'sidecars', 'cockpit', 'server.mjs')], {
+    env: {
+      ...process.env,
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: '',
+      ANTIGRAVITY_SIDECAR_APP_DATA_DIR: './relative-escape',
+    },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.notEqual(badStartup.status, 0);
+  assert.equal(existsSync(join(isolatedHome, '.gemini')), false);
 });
