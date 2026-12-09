@@ -510,7 +510,7 @@ test('VF-07 & VF-44: mod-runtime server enforces Origin/Sec-Fetch-Site CSRF, POS
     assert.equal(oversize.status, 413);
 
     // Multi-byte UTF-8 split mid-sequence across TCP chunks
-    const cwdValue = 'C:/workspace/🚀-project';
+    const cwdValue = join(tempDir('porter-utf8-'), '🚀-project');
     const buf = Buffer.from(JSON.stringify({ conv: 'c-utf8', cwd: cwdValue }), 'utf8');
     const splitAt = buf.indexOf(Buffer.from('🚀', 'utf8')) + 2;
     const splitStatus = await new Promise((resolveReq, rejectReq) => {
