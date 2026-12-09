@@ -3,13 +3,32 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const { draw } = window.PorterDraw;
-  const params = new URLSearchParams(location.search);
-  const token = params.get('token') || '';
-  const raw = params.get('conversationId') || '';
+  const cfg = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+  const search = typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    : location.search;
+  const params = new URLSearchParams(search);
+  const token = (typeof cfg?.token === 'string' && cfg.token) || params.get('token') || '';
+  const raw = (typeof cfg?.conversationId === 'string' && cfg.conversationId) || params.get('conversationId') || '';
   // A frame with no id, or _new, belongs to a conversation that doesn't exist yet (live).
   const conv = raw && raw !== '_new' ? raw : '';
+  const isRemoteHost = cfg?.remoteHost === true || params.get('remoteHost') === '1' || params.get('remoteHost') === 'true';
+  const doFetch = typeof window.sidecar?.fetch === 'function' ? window.sidecar.fetch : fetch;
   const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': token };
-  const post = (path, body) => fetch(path, { method: 'POST', headers, body: JSON.stringify({ conv, ...body }) }).then((r) => r.json());
+  const post = async (path, body, extraHeaders) => {
+    const reqHeaders = extraHeaders ? { ...headers, ...extraHeaders } : headers;
+    const r = await doFetch(path, { method: 'POST', headers: reqHeaders, body: JSON.stringify({ conv, ...body }) });
+    let data = {};
+    try {
+      data = (await r?.json?.()) ?? {};
+    } catch {
+      data = {};
+    }
+    if (r?.ok === false || (typeof r?.status === 'number' && r.status >= 400)) {
+      throw new Error(data?.error || `HTTP ${r?.status ?? 'error'}`);
+    }
+    return data;
+  };
   let state = { panes: [], strips: [], commands: [], status: null };
   let active = null;
   let viewId = null;
@@ -66,8 +85,14 @@
     ta.remove();
     return ok;
   }
+  let usePoll = false;
+  let pollNudge = () => {};
+  let clearPollTimer = () => {};
   const status = (text) => { $('status').textContent = text ?? ''; };
-  const act = (cb, ...args) => post('/api/action', { cb: cb.$cb, args }).then((r) => { if (r.error) toast(r.error); });
+  const act = (cb, ...args) => post('/api/action', { cb: cb.$cb, args }).then((r) => {
+    if (r.error) toast(r.error);
+    if (usePoll) pollNudge();
+  }).catch((err) => toast(err?.message || 'Action failed.'));
   const note = (className, textContent) => Object.assign(document.createElement('div'), { className, textContent });
 
   // Hidden copies (another conversation's frame, Hangar's embedded views) must not
@@ -75,11 +100,20 @@
   // Hangar's word, since it can hide its own view with CSS the observer can't see.
   let inViewport = false;
   let reported = null;
+  const isVisible = () => hostVisible && document.visibilityState === 'visible' && inViewport;
   function report() {
-    const visible = hostVisible && document.visibilityState === 'visible' && inViewport;
+    const visible = isVisible();
     if (viewId === null || visible === reported) return;
+    const wasHidden = reported === false;
     reported = visible;
     post('/api/visibility', { view: viewId, visible }).catch(() => {});
+    if (usePoll) {
+      if (visible) {
+        if (wasHidden) pollNudge();
+      } else {
+        clearPollTimer();
+      }
+    }
   }
   new IntersectionObserver((entries) => { inViewport = entries.at(-1).isIntersecting; report(); }).observe(document.documentElement);
   document.addEventListener('visibilitychange', report);
@@ -104,7 +138,10 @@
         input.setAttribute('aria-describedby', help.id);
         wrap.append(help);
       }
-      const run = () => post('/api/command', { command: c.name, args: input.value }).then(() => { input.value = ''; });
+      const run = () => post('/api/command', { command: c.name, args: input.value }).then(() => {
+        input.value = '';
+        if (usePoll) pollNudge();
+      }).catch((err) => toast(err?.message || 'Command failed.'));
       btn.onclick = run;
       input.onkeydown = (e) => { if (e.key === 'Enter') run(); };
       bar.appendChild(wrap);
@@ -128,7 +165,10 @@
       x.className = 'x';
       x.textContent = ' ×';
       x.title = 'Close this pane';
-      x.onclick = (e) => { e.stopPropagation(); post('/api/close', { id: p.id }); };
+      x.onclick = (e) => {
+        e.stopPropagation();
+        post('/api/close', { id: p.id }).then(() => { if (usePoll) pollNudge(); }).catch((err) => toast(err?.message || 'Close failed.'));
+      };
       b.appendChild(x);
       tabs.appendChild(b);
     }
@@ -146,7 +186,16 @@
       if (window.parent && window.parent !== window && (!window.sidecar || window.sidecar.__fallback)) {
         window.parent.postMessage?.({
           type: 'sidecar-key-event',
-          payload: { type: 'keydown', key: e.key, code: e.code, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey, altKey: e.altKey },
+          payload: {
+            eventType: 'keydown',
+            key: String(e.key || ''),
+            code: String(e.code || ''),
+            ctrlKey: Boolean(e.ctrlKey),
+            metaKey: Boolean(e.metaKey),
+            shiftKey: Boolean(e.shiftKey),
+            altKey: Boolean(e.altKey),
+            repeat: Boolean(e.repeat),
+          },
         }, '*');
       }
       return;
@@ -160,17 +209,83 @@
     $('pane').replaceChildren(note('empty', 'No conversation yet. Start one, then reopen this pane.'));
     return;
   }
-  const events = new EventSource(`/api/events?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(conv)}`);
-  events.onmessage = async (e) => {
-    const msg = JSON.parse(e.data);
+  async function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hello') { document.title = msg.mod; viewId = msg.view; reported = null; report(); }
     else if (msg.type === 'state') { state = msg; status(msg.status); renderAll(); }
     else if (msg.type === 'status') status(msg.text);
     else if (msg.type === 'toast') toast(msg.text);
     else if (msg.type === 'copy') toast((await copy(msg.text)) ? 'Copied.' : 'Could not copy.');
     else if (msg.type === 'fill') toast((await copy(msg.text)) ? 'Copied. Paste it into the prompt box.' : 'Could not copy the text for the prompt box.');
-  };
-  events.onerror = () => status('Disconnected from the sidecar. Retrying…');
+  }
+
+  let events = null;
+  let eventsThrew = false;
+  if (typeof EventSource === 'function') {
+    try {
+      events = new EventSource(`/api/events?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(conv)}`);
+    } catch {
+      events = null;
+      eventsThrew = true;
+    }
+  }
+  if (!events || events.readyState === 2) {
+    try { events?.close?.(); } catch {}
+    usePoll = true;
+    let pollBusy = false;
+    let pollQueued = false;
+    let pollTimer = null;
+    const pollIntervalMs = isRemoteHost ? 2500 : 800;
+    clearPollTimer = () => {
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pollQueued = false;
+    };
+    const schedulePoll = (ms) => {
+      if (pollTimer !== null) clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => { pollTimer = null; return pollOnce(); }, ms);
+    };
+    const pollOnce = async () => {
+      if (pollBusy) {
+        pollQueued = true;
+        return;
+      }
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pollBusy = true;
+      pollQueued = false;
+      try {
+        const r = await post('/api/poll', { view: viewId }, { 'X-Sidecar-Background-Poll': '1' });
+        for (const msg of r?.messages ?? []) await handleMessage(msg);
+      } catch {
+        status('Disconnected from the sidecar. Retrying…');
+      } finally {
+        pollBusy = false;
+        const shouldContinue = viewId === null || isVisible();
+        if (pollQueued && shouldContinue) {
+          pollQueued = false;
+          schedulePoll(0);
+        } else {
+          pollQueued = false;
+          if (shouldContinue) schedulePoll(pollIntervalMs);
+        }
+      }
+    };
+    pollNudge = () => {
+      if (viewId !== null && !isVisible()) return;
+      if (pollBusy) pollQueued = true;
+      else schedulePoll(0);
+    };
+    if (eventsThrew) schedulePoll(50);
+    else pollOnce();
+  } else {
+    events.onmessage = (e) => handleMessage(JSON.parse(e.data));
+    events.onerror = () => status('Disconnected from the sidecar. Retrying…');
+  }
 
   // The workspace is the conversation's cwd until a hook reports it.
   (async () => {
@@ -179,6 +294,7 @@
       const first = Array.isArray(uris) ? uris[0] : null;
       const cwd = first ? decodeURIComponent(new URL(first).pathname).replace(/^\/([A-Za-z]:)/, '$1') : '';
       await post('/api/view', { cwd });
+      if (usePoll) pollNudge();
     } catch {}
   })();
 })();

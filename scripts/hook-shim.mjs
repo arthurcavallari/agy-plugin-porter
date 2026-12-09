@@ -103,7 +103,7 @@ export function toSourcePayload(entry, payload) {
   const base = {
     session_id: payload.conversationId ?? '',
     transcript_path: payload.transcriptPath ?? '',
-    cwd: payload.workspacePaths?.[0] ?? process.cwd(),
+    cwd: payload.workspacePaths?.[0] || payload.cwd || process.cwd(),
     hook_event_name: entry.sourceEvent,
   };
   if (entry.dialect === 'gemini') base.timestamp = new Date().toISOString();
@@ -140,8 +140,14 @@ export function expandCommand(command, vars, { posix = false } = {}) {
       }
       return whole;
     });
-    const isQuoted = (token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"));
-    if (expandedAny && !isQuoted && !token.includes('"') && /\s/.test(expanded)) {
+    if (!posix && token.length >= 2 && token.startsWith("'") && token.endsWith("'") && !expanded.slice(1, -1).includes('"')) {
+      return `"${expanded.slice(1, -1)}"`;
+    }
+    const isQuoted =
+      (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) ||
+      (posix && token.length >= 2 && token.startsWith("'") && token.endsWith("'"));
+    const needsQuote = posix ? /\s/.test(expanded) : /[\s&|<>^()]/.test(expanded);
+    if (expandedAny && !isQuoted && !token.includes('"') && !expanded.includes('"') && needsQuote) {
       return `"${expanded}"`;
     }
     return expanded;
@@ -309,9 +315,41 @@ export function translateResult(entry, result) {
     return { stdout: '{}' };
   }
 
-  // PostToolUse: agy only takes {}. Feedback for the model has nowhere to go.
-  const feedback = blocked ? stderr : (json?.decision === 'block' ? json.reason : '');
-  return { stdout: '{}', ...(feedback ? { warning: `PostToolUse feedback dropped (agy has no channel for it): ${feedback}` } : {}) };
+  if (event !== 'PostToolUse') {
+    return { stdout: noOpinion(event) };
+  }
+
+  // PostToolUse: Antigravity 2.38.0+ accepts {"overwriteResult": "..."} ("" blanks tool output); model block feedback still has no channel.
+  const additionalCtx = typeof specific.additionalContext === 'string' ? specific.additionalContext.trim() : '';
+  const jsonBlocked =
+    json?.decision === 'block' ||
+    json?.decision === 'deny' ||
+    specific.permissionDecision === 'deny' ||
+    json?.continue === false;
+  const feedback = blocked
+    ? stderr
+    : (json?.decision === 'block' || json?.decision === 'deny')
+      ? (json.reason || additionalCtx || 'blocked')
+      : specific.permissionDecision === 'deny'
+        ? (specific.permissionDecisionReason || json?.reason || additionalCtx || 'blocked')
+        : json?.continue === false
+          ? (json.stopReason || json?.reason || additionalCtx || 'stopped')
+          : additionalCtx;
+  const warnObj = feedback ? { warning: `PostToolUse feedback dropped (agy has no channel for it): ${feedback}` } : {};
+  if (!blocked && !jsonBlocked && json) {
+    const rawOverwrite = typeof json.overwriteResult === 'string' ? json.overwriteResult : json.overwrite_result;
+    if (typeof rawOverwrite === 'string') {
+      return { stdout: JSON.stringify({ overwriteResult: rawOverwrite }), ...warnObj };
+    }
+    if (specific.updatedMCPToolOutput !== undefined && specific.updatedMCPToolOutput !== null) {
+      const overwriteResult =
+        typeof specific.updatedMCPToolOutput === 'string'
+          ? specific.updatedMCPToolOutput
+          : JSON.stringify(specific.updatedMCPToolOutput);
+      return { stdout: JSON.stringify({ overwriteResult }), ...warnObj };
+    }
+  }
+  return { stdout: '{}', ...warnObj };
 }
 
 const POSIX_SHELL_RE = /\b(?:bash|sh)\s+|\.sh\b|\$\(|\/dev\/null\b|\bexport\s+[A-Za-z_]\w*=|^\s*\[[\s!]/;
@@ -407,13 +445,29 @@ function parseArgs(argv) {
   return opts;
 }
 
+export function prepareHookExecution(rawCommand, vars, { platform = process.platform, pluginRoot = process.cwd() } = {}) {
+  const probeSpec = resolveHookSpawn(expandCommand(rawCommand, vars, { posix: true }), platform, pluginRoot);
+  const useWinGitBash = platform === 'win32' && !probeSpec.shell;
+  const posixShell = platform !== 'win32' || useWinGitBash;
+  const envVars = useWinGitBash
+    ? Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, typeof v === 'string' ? v.replace(/\\/g, '/') : v]))
+    : vars;
+  const command = expandCommand(rawCommand, vars, { posix: posixShell });
+  return { command, envVars, posixShell, useWinGitBash };
+}
+
 async function main() {
   const { event = 'PreToolUse', hook } = parseArgs(process.argv.slice(2));
   const warn = (text) => process.stderr.write(`agy-porter hook-shim [${hook ?? '?'}]: ${text}\n`);
   let out = noOpinion(event);
   try {
+    let rawIn = '';
+    if (!process.stdin.isTTY) {
+      process.stdin.setEncoding('utf8');
+      for await (const chunk of process.stdin) rawIn += chunk;
+    }
     let payload = {};
-    try { payload = JSON.parse(readFileSync(0, 'utf8').replace(/^﻿/, '') || '{}'); } catch {}
+    try { payload = JSON.parse(rawIn.replace(/^﻿/, '') || '{}'); } catch {}
     const pluginRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]$/, '');
     const config = JSON.parse(readFileSync(new URL('./hook-shim.json', import.meta.url), 'utf8'));
     const rawEntry = config.hooks?.[hook];
@@ -423,12 +477,10 @@ async function main() {
       process.stdout.write(out, () => process.exit(0));
       return;
     }
-    const projectDir = payload.workspacePaths?.[0] ?? process.cwd();
+    const projectDir = payload.workspacePaths?.[0] || payload.cwd || process.cwd();
     const vars = buildHookVars(entry.dialect, { pluginRoot, projectDir, env: process.env });
-    const probeSpec = resolveHookSpawn(expandCommand(entry.command, vars, { posix: true }), process.platform, pluginRoot);
-    const usePosix = process.platform === 'win32' && !probeSpec.shell;
-    const envVars = usePosix ? Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, v.replace(/\\/g, '/')])) : vars;
-    const result = await runCommand(expandCommand(entry.command, vars, { posix: usePosix }), {
+    const { command, envVars } = prepareHookExecution(entry.command, vars, { platform: process.platform, pluginRoot });
+    const result = await runCommand(command, {
       cwd: pluginRoot,
       env: { ...process.env, ...envVars },
       input: JSON.stringify(toSourcePayload(entry, payload)),

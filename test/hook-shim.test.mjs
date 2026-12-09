@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { test } from 'node:test';
@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { detect } from '../lib/detector.mjs';
 import { compileHooks, writeHookPort } from '../lib/hook-compiler.mjs';
-import { buildHookVars, expandCommand, resolveHookSpawn, runCommand, shouldRun, toSourcePayload, toSourceTool, translateResult } from '../scripts/hook-shim.mjs';
+import { buildHookVars, expandCommand, prepareHookExecution, resolveHookSpawn, runCommand, shouldRun, toSourcePayload, toSourceTool, translateResult } from '../scripts/hook-shim.mjs';
 import { removeLater, tempDir } from './temp.mjs';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -423,5 +423,202 @@ test('PRT-05: shouldRun and toSourcePayload strip plugin <slug>_ prefix on both 
   assert.equal(toSourcePayload(entry, eager).tool_name, 'mcp__db__query');
   assert.equal(shouldRun(entry, lazy), true);
   assert.equal(toSourcePayload(entry, lazy).tool_name, 'mcp__db__query');
+});
+
+test('2.38.0 PostToolUse translates overwriteResult (including empty string) and Claude hookSpecificOutput.updatedMCPToolOutput', () => {
+  assert.deepEqual(
+    JSON.parse(translateResult(post, { code: 0, stdout: JSON.stringify({ overwriteResult: 'redacted' }) }).stdout),
+    { overwriteResult: 'redacted' },
+  );
+  assert.deepEqual(
+    JSON.parse(translateResult(post, { code: 0, stdout: JSON.stringify({ overwriteResult: '' }) }).stdout),
+    { overwriteResult: '' },
+  );
+  assert.deepEqual(
+    JSON.parse(
+      translateResult(post, {
+        code: 0,
+        stdout: JSON.stringify({ hookSpecificOutput: { updatedMCPToolOutput: 'mcp-sanitized' } }),
+      }).stdout,
+    ),
+    { overwriteResult: 'mcp-sanitized' },
+  );
+  assert.deepEqual(
+    JSON.parse(
+      translateResult(post, {
+        code: 0,
+        stdout: JSON.stringify({ hookSpecificOutput: { updatedMCPToolOutput: { rows: 0 } } }),
+      }).stdout,
+    ),
+    { overwriteResult: '{"rows":0}' },
+  );
+  // Blocked exit code 2 ignores stdout overwriteResult and falls back to '{}'
+  assert.equal(
+    translateResult(post, { code: 2, stdout: JSON.stringify({ overwriteResult: 'bad' }), stderr: 'denied' }).stdout,
+    '{}',
+  );
+  // Blocking JSON (decision: 'block' or continue: false) also suppresses overwriteResult and emits feedback warning
+  const jsonBlocked = translateResult(post, {
+    code: 0,
+    stdout: JSON.stringify({ decision: 'block', reason: 'policy block', overwriteResult: 'ignored' }),
+  });
+  assert.equal(jsonBlocked.stdout, '{}');
+  assert.match(jsonBlocked.warning, /policy block/);
+
+  const stopBlocked = translateResult(post, {
+    code: 0,
+    stdout: JSON.stringify({ continue: false, stopReason: 'halt turn', overwriteResult: 'ignored' }),
+  });
+  assert.equal(stopBlocked.stdout, '{}');
+  assert.match(stopBlocked.warning, /halt turn/);
+
+  // Snake-case overwrite_result is preserved as camelCase overwriteResult
+  assert.deepEqual(
+    JSON.parse(translateResult(post, { code: 0, stdout: JSON.stringify({ overwrite_result: 'snake-ok' }) }).stdout),
+    { overwriteResult: 'snake-ok' },
+  );
+
+  // Non-PostToolUse fallthroughs never emit overwriteResult
+  assert.equal(
+    translateResult({ event: 'PreInvocation' }, { code: 0, stdout: JSON.stringify({ overwriteResult: 'wrong-event' }) }).stdout,
+    '{}',
+  );
+});
+
+test('VF-17 & VF-30: expandCommand re-quotes single-quoted and cmd.exe metacharacter tokens, PostToolUse handles deny + additionalContext, and payload.cwd + streamed stdin work end-to-end', async () => {
+  // VF-17: single-quoted tokens become double-quoted under cmd.exe (!posix), preserved under posix
+  assert.equal(
+    expandCommand("node '${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs' 'arg1'", { CLAUDE_PLUGIN_ROOT: 'C:\\p q\\plug' }, { posix: false }),
+    'node "C:\\p q\\plug/scripts/guard.mjs" "arg1"',
+  );
+  assert.equal(
+    expandCommand("node '${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs'", { CLAUDE_PLUGIN_ROOT: 'C:\\p q\\plug' }, { posix: true }),
+    "node 'C:/p q/plug/scripts/guard.mjs'",
+  );
+  // VF-17: cmd.exe metacharacters (& | < > ^ ( )) in unquoted expanded tokens get double-quoted when !posix
+  assert.equal(
+    expandCommand('node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs', { CLAUDE_PLUGIN_ROOT: 'C:\\Users\\A&B(1)\\plug' }, { posix: false }),
+    'node "C:\\Users\\A&B(1)\\plug/scripts/guard.mjs"',
+  );
+
+  // VF-30: payload.cwd fallback when workspacePaths is missing or empty
+  assert.equal(toSourcePayload(pre, { cwd: 'C:/fallback/cwd', toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }).cwd, 'C:/fallback/cwd');
+  assert.equal(toSourcePayload(pre, { workspacePaths: [], cwd: 'C:/fallback/cwd2', toolCall: { name: 'run_command', args: {} } }).cwd, 'C:/fallback/cwd2');
+
+  // VF-30: PostToolUse Gemini decision: 'deny', Claude permissionDecision: 'deny', and additionalContext warnings
+  const geminiDeny = translateResult(post, {
+    code: 0,
+    stdout: JSON.stringify({ decision: 'deny', reason: 'secret leaked', overwriteResult: 'must-not-apply' }),
+  });
+  assert.equal(geminiDeny.stdout, '{}');
+  assert.match(geminiDeny.warning, /secret leaked/);
+
+  const claudeDeny = translateResult(post, {
+    code: 0,
+    stdout: JSON.stringify({
+      hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'policy denied' },
+      overwriteResult: 'must-not-apply',
+    }),
+  });
+  assert.equal(claudeDeny.stdout, '{}');
+  assert.match(claudeDeny.warning, /policy denied/);
+
+  const ctxWarn = translateResult(post, {
+    code: 0,
+    stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: 'extra review context' } }),
+  });
+  assert.equal(ctxWarn.stdout, '{}');
+  assert.match(ctxWarn.warning, /extra review context/);
+
+  // VF-30: multi-chunk streamed stdin + payload.cwd passed into buildHookVars(CLAUDE_PROJECT_DIR)
+  const dir = portedClaudeFixture();
+  writeFileSync(
+    join(dir, 'scripts/bash-guard.mjs'),
+    [
+      "let raw = '';",
+      "for await (const c of process.stdin) raw += c;",
+      "const body = JSON.parse(raw);",
+      "if (body.cwd === 'C:/streamed/cwd' && process.env.CLAUDE_PROJECT_DIR === 'C:/streamed/cwd' && body.tool_input.command.includes('🚀-deny')) {",
+      "  process.stdout.write(JSON.stringify({ decision: 'deny', reason: 'stream-ok' }));",
+      "}",
+    ].join('\n'),
+  );
+  const fullJson = Buffer.from(
+    JSON.stringify({
+      cwd: 'C:/streamed/cwd',
+      pad: 'x'.repeat(70_000),
+      toolCall: { name: 'run_command', args: { CommandLine: 'echo 🚀-deny' } },
+    }),
+    'utf8',
+  );
+  const splitIdx = fullJson.indexOf(Buffer.from('🚀', 'utf8')) + 2; // split right inside 4-byte UTF-8 sequence
+  const streamed = await new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, ['scripts/hook-shim.mjs', '--event', 'PreToolUse', '--hook', 'pretooluse-1'], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', rejectRun);
+    child.on('close', (code) => resolveRun({ code, stdout: out, stderr: err }));
+    child.stdin.write(fullJson.subarray(0, splitIdx));
+    setTimeout(() => {
+      child.stdin.end(fullJson.subarray(splitIdx));
+    }, 25);
+  });
+  assert.equal(streamed.code, 0, streamed.stderr);
+  assert.deepEqual(JSON.parse(streamed.stdout), { decision: 'deny', reason: 'stream-ok' });
+});
+
+test('VF-17 POSIX shell guard: prepareHookExecution preserves single quotes on linux/darwin and win32 Git Bash while re-quoting only for win32 cmd.exe', () => {
+  const posixVars = { CLAUDE_PLUGIN_ROOT: '/opt/my plug/root', CLAUDE_PROJECT_DIR: '/work/repo' };
+  const inlineBash = "bash -c 'in=$(cat); echo $in' '${CLAUDE_PLUGIN_ROOT}/guard.mjs'";
+  const awkCmd = "awk '{print $1}' '${CLAUDE_PLUGIN_ROOT}/data.txt'";
+
+  for (const platform of ['linux', 'darwin']) {
+    const prepBash = prepareHookExecution(inlineBash, posixVars, { platform, pluginRoot: '/opt/my plug/root' });
+    assert.equal(prepBash.posixShell, true, platform);
+    assert.equal(prepBash.useWinGitBash, false, platform);
+    assert.equal(
+      prepBash.command,
+      "bash -c 'in=$(cat); echo $in' '/opt/my plug/root/guard.mjs'",
+      `${platform} must never rewrite POSIX single quotes into double quotes`,
+    );
+    assert.deepEqual(prepBash.envVars, posixVars);
+
+    const prepAwk = prepareHookExecution(awkCmd, posixVars, { platform, pluginRoot: '/opt/my plug/root' });
+    assert.equal(prepAwk.command, "awk '{print $1}' '/opt/my plug/root/data.txt'");
+  }
+
+  // win32 cmd.exe (non-POSIX node command): rewrites single-quoted path tokens to double quotes and keeps native backslashes in envVars
+  const winVars = { CLAUDE_PLUGIN_ROOT: 'C:\\Users\\A&B(1)\\plug', CLAUDE_PROJECT_DIR: 'C:\\work\\repo' };
+  const winCmd = prepareHookExecution("node '${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs' 'arg1'", winVars, {
+    platform: 'win32',
+    pluginRoot: 'C:\\Users\\A&B(1)\\plug',
+  });
+  assert.equal(winCmd.posixShell, false);
+  assert.equal(winCmd.useWinGitBash, false);
+  assert.equal(winCmd.command, 'node "C:\\Users\\A&B(1)\\plug/scripts/guard.mjs" "arg1"');
+  assert.equal(winCmd.envVars.CLAUDE_PLUGIN_ROOT, 'C:\\Users\\A&B(1)\\plug');
+
+  // win32 Git Bash (.sh / bash command when Git Bash is available): preserves single quotes AND normalizes envVars slashes
+  const prevGitBash = process.env.AGY_GIT_BASH;
+  process.env.AGY_GIT_BASH = process.execPath;
+  try {
+    const winGitBash = prepareHookExecution("bash '${CLAUDE_PLUGIN_ROOT}/hooks/check.sh' 'literal-$1'", winVars, {
+      platform: 'win32',
+      pluginRoot: 'C:\\Users\\A&B(1)\\plug',
+    });
+    assert.equal(winGitBash.posixShell, true);
+    assert.equal(winGitBash.useWinGitBash, true);
+    assert.equal(winGitBash.command, "bash 'C:/Users/A&B(1)/plug/hooks/check.sh' 'literal-$1'");
+    assert.equal(winGitBash.envVars.CLAUDE_PLUGIN_ROOT, 'C:/Users/A&B(1)/plug');
+    assert.equal(winGitBash.envVars.CLAUDE_PROJECT_DIR, 'C:/work/repo');
+  } finally {
+    if (prevGitBash === undefined) delete process.env.AGY_GIT_BASH;
+    else process.env.AGY_GIT_BASH = prevGitBash;
+  }
 });
 

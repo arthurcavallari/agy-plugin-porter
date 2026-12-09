@@ -5,10 +5,15 @@
   const ui = window.AgyUI;
   const $ = (id) => document.getElementById(id);
   const esc = (s) => ui.escHtml(s ?? '');
-  const token = new URLSearchParams(location.search).get('token') || '';
+  const cfg = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+  const search = typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    : location.search;
+  const token = (typeof cfg?.token === 'string' && cfg.token) || new URLSearchParams(search).get('token') || '';
+  const doFetch = typeof window.sidecar?.fetch === 'function' ? window.sidecar.fetch : fetch;
   const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': token };
   const api = async (path, body) => {
-    const res = await fetch(path, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+    const res = await doFetch(path, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `request failed (${res.status})`);
     return data;

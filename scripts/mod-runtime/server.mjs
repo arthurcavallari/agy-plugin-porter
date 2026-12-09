@@ -6,20 +6,32 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { Engine } from './engine.mjs';
 import { removeServerInfoIfOurs, stopOnSignals, watchLanguageServer, writeServerInfo } from './lifecycle.mjs';
-import { LOOPBACK, MOD } from './locate.mjs';
+import { LOOPBACK, MOD, resolvePreloadAppDir, resolveSidecarDataDir } from './locate.mjs';
 
-const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR?.trim()
-  || join(homedir(), '.gemini', 'antigravity', 'sidecar_data', MOD.plugin, MOD.sidecar, 'data');
+const DATA_DIR = resolveSidecarDataDir();
+if (!DATA_DIR) {
+  console.error(`[${MOD.plugin}/${MOD.sidecar}] refusing to start: invalid data directory environment configuration`);
+  process.exit(1);
+}
 mkdirSync(DATA_DIR, { recursive: true });
 const tokens = [randomBytes(24).toString('hex'), process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN].filter(Boolean);
-const views = new Map(); // conversation id -> Map(view id -> {res, visible})
+const POLL_VIEW_TTL_MS = 15_000;
+const views = new Map(); // conversation id -> Map(view id -> {res, queue, visible, lastSeen})
 let nextView = 1;
+
+function pruneStaleViews(conv) {
+  const map = views.get(conv);
+  if (!map) return;
+  const now = Date.now();
+  for (const [id, v] of map) {
+    if (!v.res && now - v.lastSeen > POLL_VIEW_TTL_MS) map.delete(id);
+  }
+}
 
 function log(event, data = {}) {
   try { appendFileSync(join(DATA_DIR, 'runtime.log'), JSON.stringify({ at: new Date().toISOString(), pid: process.pid, event, ...data }) + '\n'); } catch {}
@@ -31,25 +43,81 @@ const engine = new Engine({
   modUrl: pathToFileURL(join(import.meta.dirname, MOD.entry)).href,
   dataDir: DATA_DIR,
   log,
-  visibleViews: (conv) => [...(views.get(conv)?.values() ?? [])].filter((v) => v.visible).length,
+  visibleViews: (conv) => {
+    pruneStaleViews(conv);
+    return [...(views.get(conv)?.values() ?? [])].filter((v) => v.visible).length;
+  },
   emit: (conv, msg) => {
+    pruneStaleViews(conv);
     const text = `data: ${JSON.stringify(msg)}\n\n`;
-    for (const v of views.get(conv)?.values() ?? []) v.res.write(text);
+    for (const v of views.get(conv)?.values() ?? []) {
+      if (v.res) {
+        v.res.write(text);
+      } else if (v.queue) {
+        if (msg?.type === 'state') {
+          const idx = v.queue.findIndex((m) => m?.type === 'state');
+          if (idx >= 0) v.queue.splice(idx, 1);
+        }
+        if (v.queue.length < 100) v.queue.push(msg);
+      }
+    }
   },
 });
 
 const pill = `[Open ${MOD.title}](sidecar://${MOD.plugin}/${MOD.sidecar}/ui.html)`;
 
+const MAX_JSON_BYTES = 4_000_000;
+const ALLOWED_ORIGIN_RE = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|plugin:\/\/[a-z0-9][a-z0-9._-]*)$/i;
+
 function send(res, status, body, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  const hdrs = { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (status === 413) hdrs.Connection = 'close';
+  res.writeHead(status, hdrs);
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function readJson(req) {
-  return new Promise((resolve) => {
-    let raw = '';
-    req.on('data', (c) => { if (raw.length < 4e6) raw += c; });
-    req.on('end', () => { try { const v = raw ? JSON.parse(raw) : {}; resolve(v && typeof v === 'object' ? v : {}); } catch { resolve({}); } });
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function readJson(req, maxBytes = MAX_JSON_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    req.on('data', (chunk) => {
+      if (done) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        done = true;
+        chunks.length = 0;
+        req.resume();
+        reject(httpError(413, `request body exceeds ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      const raw = Buffer.concat(chunks, total).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(httpError(400, 'JSON body must be an object'));
+        }
+        resolve(parsed);
+      } catch {
+        reject(httpError(400, 'invalid JSON body'));
+      }
+    });
+    req.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(httpError(400, err.message || 'request stream error'));
+    });
   });
 }
 
@@ -58,12 +126,18 @@ function readJson(req) {
 // falling back to a safe JS stub when running standalone outside Antigravity Desktop.
 const FALLBACK_PRELOAD_JS = `(() => {
   if (window.sidecar) return;
-  const p = new URLSearchParams(location.search);
-  window.sidecar = { __fallback: true, conversationId: p.get('conversationId') || '', getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {}, ui: {} };
+  const cfg = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+  const raw = typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+    : location.search;
+  const p = new URLSearchParams(raw);
+  const cid = (typeof cfg?.conversationId === 'string' && cfg.conversationId) || p.get('conversationId') || '';
+  window.sidecar = { __fallback: true, conversationId: cid, getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {}, ui: {} };
 })();\n`;
 
 function preloadJs() {
-  const appDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || join(homedir(), '.gemini', 'antigravity');
+  const appDir = resolvePreloadAppDir();
+  if (!appDir) return FALLBACK_PRELOAD_JS;
   try { return readFileSync(join(appDir, 'lib', 'node_modules', 'sidecar_sdk', 'preload.js'), 'utf8'); } catch { return FALLBACK_PRELOAD_JS; }
 }
 
@@ -92,11 +166,32 @@ const routes = {
     res.write(`data: ${JSON.stringify({ type: 'hello', mod: MOD.title, conv, view: id })}\n\n`);
     if (!conv) return;
     if (!views.has(conv)) views.set(conv, new Map());
-    views.get(conv).set(id, { res, visible: false });
+    views.get(conv).set(id, { res, queue: null, visible: false, lastSeen: Date.now() });
     req.on('close', () => views.get(conv)?.delete(id));
     log('view-open', { conv, view: id, views: views.get(conv).size });
     const inst = await engine.get(conv);
     await inst.render();
+  },
+  // HTTP poll fallback for 2.38.0 SafeContentFrame, where EventSource is stubbed CLOSED (readyState === 2).
+  'POST /api/poll': async (req, res, url, body) => {
+    const conv = convOf(body.conv);
+    if (!conv) return send(res, 200, { view: null, messages: [{ type: 'hello', mod: MOD.title, conv: '', view: null }] });
+    pruneStaleViews(conv);
+    if (!views.has(conv)) views.set(conv, new Map());
+    const map = views.get(conv);
+    let id = typeof body.view === 'string' && body.view ? body.view : '';
+    let entry = id ? map.get(id) : null;
+    if (!entry || entry.res) {
+      id = String(nextView++);
+      entry = { res: null, queue: [{ type: 'hello', mod: MOD.title, conv, view: id }], visible: false, lastSeen: Date.now() };
+      map.set(id, entry);
+      log('view-open', { conv, view: id, views: map.size, transport: 'poll' });
+      const inst = await engine.get(conv);
+      await inst.render();
+    } else {
+      entry.lastSeen = Date.now();
+    }
+    send(res, 200, { view: id, messages: entry.queue.splice(0) });
   },
   // The view reports its workspace, which is the conversation's cwd until a hook says otherwise.
   'POST /api/view': async (req, res, url, body) => {
@@ -107,7 +202,10 @@ const routes = {
   // visibilityState + IntersectionObserver from the view: hidden copies don't count.
   'POST /api/visibility': async (req, res, url, body) => {
     const v = views.get(convOf(body.conv))?.get(String(body.view));
-    if (v) v.visible = body.visible === true;
+    if (v) {
+      v.visible = body.visible === true;
+      v.lastSeen = Date.now();
+    }
     send(res, 200, { ok: Boolean(v) });
   },
   'POST /api/action': async (req, res, url, body) => {
@@ -170,14 +268,26 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && Object.hasOwn(STATIC, url.pathname)) {
     return send(res, 200, readFileSync(join(import.meta.dirname, url.pathname.slice(1)), 'utf8'), `${STATIC[url.pathname]}; charset=utf-8`);
   }
-  if (!tokenOk(req.headers['x-sidecar-token'] || url.searchParams.get('token'))) return send(res, 401, { error: 'no valid token' });
+  const origin = req.headers.origin;
+  const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').toLowerCase();
+  if ((origin !== undefined && !ALLOWED_ORIGIN_RE.test(String(origin))) || secFetchSite === 'cross-site') {
+    return send(res, 403, { error: 'forbidden cross-origin request' });
+  }
+  const rawHeaderTok = req.headers['x-sidecar-token'];
+  const headerTok = Array.isArray(rawHeaderTok) ? rawHeaderTok[0] : rawHeaderTok;
+  const providedTok = req.method === 'POST' ? headerTok : (headerTok || url.searchParams.get('token'));
+  if (!tokenOk(providedTok)) return send(res, 401, { error: 'no valid token' });
   const key = `${req.method} ${url.pathname}`;
   if (!Object.hasOwn(routes, key)) return send(res, 404, { error: 'not found' });
+  if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) {
+    return send(res, 415, { error: 'expected application/json content-type' });
+  }
   try {
     await routes[key](req, res, url, req.method === 'POST' ? await readJson(req) : null);
   } catch (err) {
-    log('route-error', { path: url.pathname, message: err.message });
-    if (!res.headersSent) send(res, 500, { error: err.message });
+    const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+    if (status >= 500) log('route-error', { path: url.pathname, message: err.message });
+    if (!res.headersSent) send(res, status, { error: err.message });
   }
 });
 

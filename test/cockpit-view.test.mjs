@@ -259,3 +259,23 @@ test('Export report falls back safely to AgyUI.openDownloadModal when AgyShell i
   assert.ok(modal, 'fallback opened AgyUI download modal');
   assert.match(modal.textContent, /review-port-report\.md/);
 });
+
+test('2.38.0 SafeContentFrame blob: cockpit view resolves token from __ANTIGRAVITY_SIDECAR_CONFIG__ when location.search is empty', async () => {
+  const html = readFileSync(`${COCKPIT}ui.html`, 'utf8');
+  const { window: win, document: doc } = parseHTML(html);
+  win.__ANTIGRAVITY_SIDECAR_CONFIG__ = { token: 'safe-frame-cockpit-tok', conversationId: 'conv-1', remoteHost: true };
+  attachAgyUI(win);
+  const seenTokens = [];
+  const fetchStub = async (_path, init = {}) => {
+    seenTokens.push(init.headers?.['X-Sidecar-Token']);
+    return { ok: true, status: 200, json: async () => ({ busy: false, previews: [] }) };
+  };
+  new Function('window', 'document', 'location', 'fetch', readFileSync(`${COCKPIT}ui.js`, 'utf8'))(
+    win,
+    doc,
+    { search: '' },
+    fetchStub,
+  );
+  await settle();
+  assert.deepEqual(seenTokens, ['safe-frame-cockpit-tok']);
+});
