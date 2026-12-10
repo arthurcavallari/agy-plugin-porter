@@ -21,8 +21,48 @@ if (!DATA_DIR) {
 mkdirSync(DATA_DIR, { recursive: true });
 const tokens = [randomBytes(24).toString('hex'), process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN].filter(Boolean);
 const POLL_VIEW_TTL_MS = 15_000;
-const views = new Map(); // conversation id -> Map(view id -> {res, queue, visible, lastSeen})
+const MAX_SSE_CLIENTS = 4;
+const SSE_HEARTBEAT_MS = 15_000;
+const views = new Map(); // conversation id -> Map(view id -> {res, queue, visible, lastSeen, streamKey})
+const activeSse = new Map(); // streamKey -> {res, conv, id, clientId}
+let sseHeartbeatTimer = null;
 let nextView = 1;
+
+function evictSseStream(streamKey, sendLeaseExpired = false) {
+  const rec = activeSse.get(streamKey);
+  if (!rec) return false;
+  activeSse.delete(streamKey);
+  views.get(rec.conv)?.delete(rec.id);
+  if (activeSse.size === 0 && sseHeartbeatTimer !== null) {
+    clearInterval(sseHeartbeatTimer);
+    sseHeartbeatTimer = null;
+  }
+  try {
+    if (sendLeaseExpired && !rec.res.writableEnded && !rec.res.destroyed) {
+      rec.res.write('event: sse_lease_expired\ndata: {"retryMs":15000}\n\n');
+    }
+    rec.res.end();
+  } catch {}
+  return true;
+}
+
+function ensureSseHeartbeat() {
+  if (sseHeartbeatTimer !== null || activeSse.size === 0) return;
+  sseHeartbeatTimer = setInterval(() => {
+    for (const [key, rec] of activeSse) {
+      if (rec.res.writableEnded || rec.res.destroyed) {
+        evictSseStream(key, false);
+        continue;
+      }
+      try {
+        rec.res.write(': ping\n\n');
+      } catch {
+        evictSseStream(key, false);
+      }
+    }
+  }, SSE_HEARTBEAT_MS);
+  sseHeartbeatTimer.unref?.();
+}
 
 function pruneStaleViews(conv) {
   const map = views.get(conv);
@@ -161,16 +201,48 @@ const convOf = (v) => (typeof v === 'string' && v && v !== '_new' ? v : '');
 const routes = {
   'GET /api/events': async (req, res, url) => {
     const conv = convOf(url.searchParams.get('conv'));
+    const rawCid = url.searchParams.get('clientId') ?? '';
+    const clientId = /^[A-Za-z0-9._-]{1,64}$/.test(rawCid.trim()) ? rawCid.trim() : '';
     const id = String(nextView++);
+    if (clientId && activeSse.has(clientId)) {
+      evictSseStream(clientId, false);
+    }
+    while (activeSse.size >= MAX_SSE_CLIENTS) {
+      const oldest = activeSse.keys().next().value;
+      if (oldest === undefined) break;
+      evictSseStream(oldest, true);
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
     res.write(`data: ${JSON.stringify({ type: 'hello', mod: MOD.title, conv, view: id })}\n\n`);
-    if (!conv) return;
+    if (!conv) {
+      res.end();
+      return;
+    }
+    const streamKey = clientId || Symbol('sse');
     if (!views.has(conv)) views.set(conv, new Map());
-    views.get(conv).set(id, { res, queue: null, visible: false, lastSeen: Date.now() });
-    req.on('close', () => views.get(conv)?.delete(id));
+    views.get(conv).set(id, { res, queue: null, visible: false, lastSeen: Date.now(), streamKey });
+    activeSse.set(streamKey, { res, conv, id, clientId });
+    ensureSseHeartbeat();
+    const onClose = () => {
+      if (activeSse.get(streamKey)?.res === res) {
+        activeSse.delete(streamKey);
+        if (activeSse.size === 0 && sseHeartbeatTimer !== null) {
+          clearInterval(sseHeartbeatTimer);
+          sseHeartbeatTimer = null;
+        }
+      }
+      views.get(conv)?.delete(id);
+    };
+    req.on('close', onClose);
+    res.on('close', onClose);
     log('view-open', { conv, view: id, views: views.get(conv).size });
     const inst = await engine.get(conv);
     await inst.render();
+  },
+  'POST /api/events/close': async (req, res, url, body) => {
+    const rawCid = typeof body?.clientId === 'string' ? body.clientId.trim() : '';
+    const closed = rawCid ? evictSseStream(rawCid, false) : false;
+    send(res, 200, { ok: true, closed });
   },
   // HTTP poll fallback for 2.38.0 SafeContentFrame, where EventSource is stubbed CLOSED (readyState === 2).
   'POST /api/poll': async (req, res, url, body) => {

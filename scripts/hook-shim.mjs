@@ -116,8 +116,16 @@ export function toSourcePayload(entry, payload) {
       return { ...base, ...toSourceTool(payload.toolCall, entry.dialect, entry.matcher, entry.slug), tool_response: payload.error ? { error: payload.error } : {} };
     case 'SessionStart':
       return { ...base, source: 'startup' };
+    case 'PreInvocation':
+      return { ...base, prompt: payload.lastUserInput ?? '' };
     case 'Stop':
-      return { ...base, stop_hook_active: Number(payload.executionNum ?? 1) > 1 };
+      return {
+        ...base,
+        stop_hook_active:
+          typeof payload.continuationActive === 'boolean'
+            ? payload.continuationActive
+            : Number(payload.executionNum ?? 1) > 1,
+      };
     default:
       return base;
   }
@@ -237,6 +245,9 @@ function matchesSourceMatcher(matcher, toolName, rawToolName) {
 // success, live-tested). Claude splits it: PostToolUse runs on success only,
 // PostToolUseFailure on failure only.
 export function shouldRun(entry, payload) {
+  if (entry.event === 'PreInvocation' && (entry.sourceEvent === 'UserPromptSubmit' || entry.sourceEvent === 'BeforeAgent')) {
+    if (Number(payload?.invocationNum ?? 0) !== 0) return false;
+  }
   if (entry.event === 'PostToolUse' && entry.dialect === 'claude') {
     if (Boolean(payload.error) !== (entry.sourceEvent === 'PostToolUseFailure')) return false;
   }
@@ -305,6 +316,32 @@ export function translateResult(entry, result) {
 
   if (event === 'SessionStart') {
     const text = json ? specific.additionalContext : (blocked ? '' : stdout);
+    if (typeof text !== 'string' || !text.trim()) return { stdout: '{}' };
+    return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text.trim() } }] }) };
+  }
+
+  if (event === 'PreInvocation') {
+    const reasonOr = (r, fallback) => (typeof r === 'string' && r.trim() ? r.trim() : fallback);
+    if (blocked) {
+      return {
+        stdout: JSON.stringify({
+          injectSteps: [{ errorMessage: { userMessage: reasonOr(stderr, 'Blocked by hook') } }],
+          terminationBehavior: 'terminate',
+        }),
+      };
+    }
+    if (json && (json.decision === 'block' || json.decision === 'deny' || json.continue === false)) {
+      const msg = reasonOr(json.reason || json.stopReason || specific.additionalContext, 'Blocked by hook');
+      return {
+        stdout: JSON.stringify({
+          injectSteps: [{ errorMessage: { userMessage: msg } }],
+          terminationBehavior: 'terminate',
+        }),
+      };
+    }
+    const text = json
+      ? (typeof specific.additionalContext === 'string' ? specific.additionalContext : json.systemMessage)
+      : stdout;
     if (typeof text !== 'string' || !text.trim()) return { stdout: '{}' };
     return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text.trim() } }] }) };
   }

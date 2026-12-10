@@ -62,8 +62,10 @@ export class Engine {
     switch (event) {
       case 'PreInvocation': {
         // PreInvocation runs before every model call: only the first one of a turn
+        // (invocationNum === 0 on Antigravity 2.39+, falling back to !inst.inTurn on older hosts)
         // starts it, and only that one adds prompt.context.
-        if (inst.inTurn) return { stdout: '{}' };
+        const hasInvNum = typeof payload?.invocationNum === 'number';
+        if (hasInvNum ? payload.invocationNum !== 0 : inst.inTurn) return { stdout: '{}' };
         inst.inTurn = true;
         await inst.dispatch('turn.start', {}, () => undefined);
         return { stdout: await this.promptContext(inst) };
