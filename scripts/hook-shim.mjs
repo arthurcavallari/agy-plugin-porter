@@ -5,9 +5,11 @@
 // command in hook-shim.json, feeds it a translated payload, and turns its exit
 // code and output back into agy's hook contract. It has no dependencies.
 //
-// agy contract (live-tested on agy 1.4.5, see docs/agy-baseline.md):
-// - PreToolUse: empty stdout is "no opinion"; `{}` is a deny; any nonzero exit
-//   fails the tool call. So the shim always exits 0 and prints nothing unless
+// agy contract (live-tested on agy 1.4.5 through Antigravity 2.41.3, see docs/agy-baseline.md):
+// - PreToolUse: empty stdout is "no opinion" (universally safe across <= 2.39.0 and 2.41.3+);
+//   in <= 2.39.0 `{}` denied, whereas 2.41.3 made PreToolHookResult.allow_tool optional
+//   (defaulting "allow" for user/workspace hooks while org-required hooks fail closed).
+//   Any nonzero exit fails the tool call, so the shim exits 0 and prints nothing unless
 //   the script decided something.
 // - SessionStart / Stop / PostToolUse: stdout must be a JSON object.
 import { spawn } from 'node:child_process';

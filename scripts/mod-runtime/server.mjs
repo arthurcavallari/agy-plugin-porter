@@ -172,7 +172,34 @@ const FALLBACK_PRELOAD_JS = `(() => {
     : location.search;
   const p = new URLSearchParams(raw);
   const cid = (typeof cfg?.conversationId === 'string' && cfg.conversationId) || p.get('conversationId') || '';
-  window.sidecar = { __fallback: true, conversationId: cid, getWorkspaceUris: async () => [], onWorkspaceChange: () => () => {}, ui: {} };
+  const pm = (msg) => { if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); };
+  window.sidecar = {
+    __fallback: true,
+    conversationId: cid,
+    getWorkspaceUris: async () => [],
+    onWorkspaceChange: () => () => {},
+    ui: {
+      removeArtifactComment(id) {
+        if (typeof id !== 'string' || !id.trim() || id.length > 128) return;
+        pm({ type: 'remove-artifact-comment', payload: { id } });
+      },
+      openExternal(url) {
+        if (typeof url !== 'string') return;
+        const trimmed = url.trim();
+        if (!trimmed || trimmed.length > 8192) return;
+        let parsed;
+        try { parsed = new URL(trimmed); } catch { return; }
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.href.length > 8192) return;
+        if (window.parent && window.parent !== window) pm({ type: 'open-external', payload: { url: parsed.href } });
+        else if (typeof window.open === 'function') window.open(parsed.href, '_blank', 'noopener,noreferrer');
+      },
+      connectPlugin(pluginIds) {
+        const list = typeof pluginIds === 'string' ? [pluginIds] : Array.isArray(pluginIds) ? pluginIds : [];
+        const clean = [...new Set(list.map((s) => (typeof s === 'string' ? s.trim() : '')).filter((s) => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s)))].slice(0, 4);
+        if (clean.length > 0) pm({ type: 'connect-plugin', payload: { pluginIds: clean } });
+      },
+    },
+  };
 })();\n`;
 
 function preloadJs() {
