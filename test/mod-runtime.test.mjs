@@ -748,3 +748,30 @@ test('2.39.0 mod-runtime guardrails: PreInvocation invocationNum > 0 short-circu
     s.close();
   }
 });
+
+test('2.41.3 mod-runtime FALLBACK_PRELOAD_JS exposes safe removeArtifactComment, openExternal, and connectPlugin stubs', async () => {
+  const vm = await import('node:vm');
+  const serverSrc = readFileSync(new URL('../scripts/mod-runtime/server.mjs', import.meta.url), 'utf8');
+  const m = serverSrc.match(/const FALLBACK_PRELOAD_JS = `([\s\S]*?)`;/);
+  assert.ok(m, 'FALLBACK_PRELOAD_JS literal must exist');
+
+  const posted = [];
+  const win = {
+    parent: { postMessage: (msg) => posted.push(msg) },
+    location: { search: '?conversationId=c-241' },
+  };
+  const code = vm.runInNewContext(`\`${m[1]}\``);
+  vm.runInNewContext(code, { window: win, location: win.location, URL, URLSearchParams });
+
+  win.sidecar.ui.removeArtifactComment('  note-1  ');
+  win.sidecar.ui.openExternal('https://example.com/docs');
+  win.sidecar.ui.openExternal('https://user:pass@example.com/bad');
+  win.sidecar.ui.openExternal('javascript:alert(1)');
+  win.sidecar.ui.connectPlugin(['alpha', 'alpha', 'BAD!', 'beta', 'gamma', 'delta', 'epsilon']);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [
+    { type: 'remove-artifact-comment', payload: { id: 'note-1' } },
+    { type: 'open-external', payload: { url: 'https://example.com/docs' } },
+    { type: 'connect-plugin', payload: { pluginIds: ['alpha', 'beta', 'gamma', 'delta'] } },
+  ]);
+});

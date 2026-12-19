@@ -500,3 +500,27 @@ test('LOCAL_TIER_3_RPC_RE 2.38.0 parity, mod.json-only sidecars/<id> (VF-12), an
     rmSync(shellDir, { recursive: true, force: true });
   }
 });
+
+test('2.41.3 SidecarUIView.hide_floating_composer does not cause false-positive TIER_3 escalation in static-auditor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'porter-241-hfc-'));
+  try {
+    mkdirSync(join(dir, 'sidecars', 'pane'), { recursive: true });
+    writeFileSync(join(dir, 'plugin.json'), JSON.stringify({ name: 'hfc-demo', version: '1.0.0' }));
+    writeFileSync(join(dir, 'sidecars', 'pane', 'server.mjs'), 'export const ok = 1;\n');
+    writeFileSync(
+      join(dir, 'sidecars', 'pane', 'sidecar.json'),
+      JSON.stringify({
+        command: 'node',
+        args: ['server.mjs'],
+        has_web_ui: true,
+        ui_config: {
+          views: [{ entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE', path: '/', show_in_toolbar: true, hide_floating_composer: true }],
+        },
+      }),
+    );
+    const res = inferTier(dir);
+    assert.equal(res.tier, 'TIER_2_LOCAL_TOOLING');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
