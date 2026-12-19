@@ -219,11 +219,12 @@
     else if (msg.type === 'fill') toast((await copy(msg.text)) ? 'Copied. Paste it into the prompt box.' : 'Could not copy the text for the prompt box.');
   }
 
+  const clientId = `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   let events = null;
   let eventsThrew = false;
   if (typeof EventSource === 'function') {
     try {
-      events = new EventSource(`/api/events?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(conv)}`);
+      events = new EventSource(`/api/events?token=${encodeURIComponent(token)}&conv=${encodeURIComponent(conv)}&clientId=${encodeURIComponent(clientId)}`);
     } catch {
       events = null;
       eventsThrew = true;
@@ -285,6 +286,21 @@
   } else {
     events.onmessage = (e) => handleMessage(JSON.parse(e.data));
     events.onerror = () => status('Disconnected from the sidecar. Retrying…');
+    events.addEventListener?.('sse_lease_expired', () => {
+      try { events?.close?.(); } catch {}
+      status('Session moved to a newer tab.');
+    });
+    window.addEventListener?.('pagehide', () => {
+      try { events?.close?.(); } catch {}
+      try {
+        doFetch('/api/events/close', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ conv, clientId }),
+          keepalive: true,
+        }).catch?.(() => {});
+      } catch {}
+    });
   }
 
   // The workspace is the conversation's cwd until a hook reports it.

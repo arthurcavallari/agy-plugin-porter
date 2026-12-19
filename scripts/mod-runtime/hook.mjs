@@ -15,10 +15,14 @@ let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
 let payload = {};
 try { payload = JSON.parse(raw.replace(/^﻿/, '') || '{}'); } catch {}
-try {
-  const r = await callSidecar('/api/hook', { event, payload });
-  finish(typeof r.stdout === 'string' ? r.stdout : noOpinion);
-} catch (err) {
-  process.stderr.write(`agy-porter mod hook: ${err.message}; not blocking\n`);
-  finish(noOpinion);
+if (event === 'PreInvocation' && typeof payload?.invocationNum === 'number' && payload.invocationNum > 0) {
+  finish('{}');
+} else {
+  try {
+    const r = await callSidecar('/api/hook', { event, payload });
+    finish(typeof r.stdout === 'string' ? r.stdout : noOpinion);
+  } catch (err) {
+    process.stderr.write(`agy-porter mod hook: ${err.message}; not blocking\n`);
+    finish(noOpinion);
+  }
 }

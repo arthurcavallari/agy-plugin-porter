@@ -622,3 +622,45 @@ test('VF-17 POSIX shell guard: prepareHookExecution preserves single quotes on l
   }
 });
 
+test('2.39.0 UserPromptSubmit / BeforeAgent -> PreInvocation: runs on invocationNum === 0 with lastUserInput, skips follow-up loops, and translates context + block decisions', () => {
+  const ups = { event: 'PreInvocation', sourceEvent: 'UserPromptSubmit', dialect: 'claude', timeout: 10 };
+  const beforeAgent = { event: 'PreInvocation', sourceEvent: 'BeforeAgent', dialect: 'gemini', timeout: 10 };
+
+  assert.equal(shouldRun(ups, { invocationNum: 0, lastUserInput: 'ship it' }), true);
+  assert.equal(shouldRun(ups, { lastUserInput: 'ship it' }), true);
+  assert.equal(shouldRun(ups, { invocationNum: 1, lastUserInput: 'ship it' }), false);
+  assert.equal(shouldRun(beforeAgent, { invocationNum: 2, lastUserInput: 'ship it' }), false);
+
+  const claudePayload = toSourcePayload(ups, {
+    conversationId: 'c-239',
+    workspacePaths: ['C:/ws'],
+    lastUserInput: 'explain this diff',
+    invocationNum: 0,
+  });
+  assert.equal(claudePayload.hook_event_name, 'UserPromptSubmit');
+  assert.equal(claudePayload.prompt, 'explain this diff');
+
+  // Stop continuationActive (2.39+) takes precedence over executionNum
+  assert.equal(toSourcePayload(stop, { executionNum: 2, continuationActive: false }).stop_hook_active, false);
+  assert.equal(toSourcePayload(stop, { executionNum: 1, continuationActive: true }).stop_hook_active, true);
+
+  // Context injection & prompt termination
+  assert.deepEqual(
+    JSON.parse(translateResult(ups, { code: 0, stdout: 'extra prompt guidance\n', stderr: '' }).stdout),
+    { injectSteps: [{ systemMessage: { systemMessage: 'extra prompt guidance' } }] },
+  );
+  assert.deepEqual(
+    JSON.parse(translateResult(ups, { code: 0, stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: 'rule 1' } }), stderr: '' }).stdout),
+    { injectSteps: [{ systemMessage: { systemMessage: 'rule 1' } }] },
+  );
+  assert.deepEqual(
+    JSON.parse(translateResult(ups, { code: 2, stdout: '', stderr: 'forbidden prompt' }).stdout),
+    { injectSteps: [{ errorMessage: { userMessage: 'forbidden prompt' } }], terminationBehavior: 'terminate' },
+  );
+  assert.deepEqual(
+    JSON.parse(translateResult(ups, { code: 0, stdout: JSON.stringify({ decision: 'block', reason: 'policy violation' }), stderr: '' }).stdout),
+    { injectSteps: [{ errorMessage: { userMessage: 'policy violation' } }], terminationBehavior: 'terminate' },
+  );
+});
+
+

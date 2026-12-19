@@ -29,8 +29,12 @@ test('claude fixture: native named shape, remapped matchers, flat SessionStart',
   }]);
   assert.equal(shimConfig.hooks['pretooluse-1'].command, 'node "${CLAUDE_PLUGIN_ROOT}/scripts/bash-guard.mjs"');
   assert.equal(shimConfig.hooks['pretooluse-1'].timeout, 10);
-  assert.deepEqual(items(report.unported), ['hook:UserPromptSubmit']);
-  assert.equal(report.ported.length, 3);
+  assert.deepEqual(native.PreInvocation, [{
+    type: 'command', command: 'node scripts/hook-shim.mjs --event PreInvocation --hook preinvocation-1', timeout: 65,
+  }]);
+  assert.equal(shimConfig.hooks['preinvocation-1'].sourceEvent, 'UserPromptSubmit');
+  assert.deepEqual(items(report.unported), []);
+  assert.equal(report.ported.length, 4);
 });
 
 test('emitted commands are cwd-relative, unquoted and variable-free', () => {
@@ -167,7 +171,7 @@ test('writeHookPort replaces the staged foreign hooks and ships the shim', () =>
   assert.equal(existsSync(join(dir, 'hooks/hooks.json')), false);
   assert.ok(existsSync(join(dir, 'scripts/hook-shim.mjs')));
   const shimConfig = JSON.parse(readFileSync(join(dir, 'scripts/hook-shim.json'), 'utf8'));
-  assert.equal(Object.keys(shimConfig.hooks).length, 3);
+  assert.equal(Object.keys(shimConfig.hooks).length, 4);
   assert.ok(JSON.parse(readFileSync(join(dir, 'hooks.json'), 'utf8'))['fixture-claude']);
 });
 

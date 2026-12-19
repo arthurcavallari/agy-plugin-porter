@@ -21,7 +21,7 @@ const files = (dir, rel = '') => readdirSync(join(dir, rel), { withFileTypes: tr
   (e.isDirectory() ? files(dir, `${rel}${e.name}/`) : [`${rel}${e.name}`])).sort();
 
 const CASES = {
-  claude: { agy: true, tier: 'TIER_3_AGENT_CONTROL', has: ['hooks.json', 'scripts/hook-shim.mjs', 'rules/AGENTS.md', 'agents/fixture-reviewer.md', 'mcp_config.json'], unported: ['hook:UserPromptSubmit'] },
+  claude: { agy: true, tier: 'TIER_3_AGENT_CONTROL', has: ['hooks.json', 'scripts/hook-shim.mjs', 'rules/AGENTS.md', 'agents/fixture-reviewer.md', 'mcp_config.json'], unported: [] },
   gemini: { agy: true, tier: 'TIER_2_LOCAL_TOOLING', has: ['hooks.json', 'rules/AGENTS.md', 'skills/hello/SKILL.md'], unported: ['gemini:excludeTools'] },
   'claude-mod': { agy: true, esbuild: true, tier: 'TIER_3_AGENT_CONTROL', has: ['hooks.json', 'sidecars/pane/sidecar.json', 'sidecars/pane/mod/hooks/register.mjs'], unported: [] },
   'claude-mod-transcript': { agy: true, tier: 'TIER_1_TELEMETRY', files: ['plugin.json'], unported: ['ui-mod:hooks/register.js'] },

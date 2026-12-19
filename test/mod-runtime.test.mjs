@@ -285,7 +285,8 @@ test('2.38.0 SafeContentFrame + ANTIGRAVITY_SIDECAR_APP_DATA_DIR: mod-runtime ui
   });
   vm.runInNewContext(readFileSync(new URL('../scripts/mod-runtime/ui.js', import.meta.url), 'utf8'), window);
   await wait(20);
-  assert.deepEqual(seenEventsUrls, ['/api/events?token=safe-mod-tok&conv=conv-safe-238']);
+  assert.equal(seenEventsUrls.length, 1);
+  assert.match(seenEventsUrls[0], /^\/api\/events\?token=safe-mod-tok&conv=conv-safe-238&clientId=v-/);
   assert.equal(seenPosts[0]?.token, 'safe-mod-tok');
   assert.equal(seenPosts[0]?.body?.conv, 'conv-safe-238');
 
@@ -677,4 +678,73 @@ test('VF-20 & VF-31: mod-runtime ui.js relays keydown eventType + repeat, throws
   releaseHeldPoll();
   await busyPromise;
   assert.equal(activeTimers().at(-1)?.ms, 0, 'pollNudge during in-flight poll must queue immediate 0ms follow-up poll');
+});
+
+test('2.39.0 mod-runtime guardrails: PreInvocation invocationNum > 0 short-circuits without sidecar HTTP call and GET /api/events caps SSE streams at 4 + ends !conv', tsx, async () => {
+  const { pluginDir } = compileSource(fixture('claude-mod'));
+  const s = await startSidecar(pluginDir);
+  try {
+    const base = `http://127.0.0.1:${s.info.port}`;
+    const tok = encodeURIComponent(s.info.token);
+
+    // 1. GET /api/events without conv writes hello and closes immediately (no leaked socket)
+    const emptyRes = await fetch(`${base}/api/events?token=${tok}`);
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = await emptyRes.text();
+    assert.match(emptyBody, /"type":"hello"/);
+
+    // 2. Opening 5 concurrent SSE streams evicts the oldest stream (MAX_SSE_CLIENTS = 4) and /api/events/close evicts by clientId
+    const openRawSse = (cid) =>
+      new Promise((resolveStream, rejectStream) => {
+        const req = httpRequest(
+          `${base}/api/events?token=${tok}&conv=conv-sse-cap&clientId=${cid}`,
+          (res) => {
+            let text = '';
+            let ended = false;
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              text += chunk;
+              if (text.includes('"type":"hello"')) {
+                resolveStream({ req, res, getText: () => text, isEnded: () => ended });
+              }
+            });
+            res.on('end', () => {
+              ended = true;
+            });
+          },
+        );
+        req.on('error', rejectStream);
+        req.end();
+      });
+
+    const streams = [];
+    for (let i = 1; i <= 5; i++) {
+      streams.push(await openRawSse(`client-${i}`));
+    }
+    await wait(50);
+    assert.equal(streams[0].isEnded(), true, '5th SSE stream must evict oldest stream under plugin:// 6-socket cap');
+    assert.match(streams[0].getText(), /sse_lease_expired/);
+
+    const closeRes = await s.call('/api/events/close', { conv: 'conv-sse-cap', clientId: 'client-2' });
+    assert.equal(closeRes.closed, true);
+    await wait(30);
+    assert.equal(streams[1].isEnded(), true);
+    for (const st of streams) {
+      try { st.req.destroy(); } catch {}
+    }
+
+    // 3. PreInvocation with invocationNum > 0 short-circuits inside hook.mjs even if sidecar is stopped
+    s.close();
+    await wait(150);
+    const shortCircuited = await runHook(
+      { ...s, env: { ...s.env, ANTIGRAVITY_EXECUTABLE_DATA_DIR: tempDir() } },
+      'PreInvocation',
+      { conversationId: 'c-239', invocationNum: 1 },
+    );
+    assert.equal(shortCircuited.code, 0);
+    assert.equal(shortCircuited.stdout, '{}');
+    assert.equal(shortCircuited.stderr, '', 'invocationNum > 0 must short-circuit without calling sidecar');
+  } finally {
+    s.close();
+  }
 });
