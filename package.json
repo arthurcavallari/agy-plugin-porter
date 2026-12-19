@@ -73,7 +73,7 @@
     "build:plugin": "node scripts/build-plugin.mjs"
   },
   "dependencies": {
-    "antigravity-sidecar-kit": "^1.12.0"
+    "antigravity-sidecar-kit": "^1.13.0"
   },
   "devDependencies": {
     "linkedom": "^0.18.15"
