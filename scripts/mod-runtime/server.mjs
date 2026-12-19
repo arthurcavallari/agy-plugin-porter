@@ -180,9 +180,8 @@ const FALLBACK_PRELOAD_JS = `(() => {
     onWorkspaceChange: () => () => {},
     ui: {
       removeArtifactComment(id) {
-        if (typeof id !== 'string') return;
-        const trimmed = id.trim();
-        if (trimmed) pm({ type: 'remove-artifact-comment', payload: { id: trimmed } });
+        if (typeof id !== 'string' || !id.trim() || id.length > 128) return;
+        pm({ type: 'remove-artifact-comment', payload: { id } });
       },
       openExternal(url) {
         if (typeof url !== 'string') return;

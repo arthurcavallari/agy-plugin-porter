@@ -764,13 +764,15 @@ test('2.41.3 mod-runtime FALLBACK_PRELOAD_JS exposes safe removeArtifactComment,
   vm.runInNewContext(code, { window: win, location: win.location, URL, URLSearchParams });
 
   win.sidecar.ui.removeArtifactComment('  note-1  ');
+  win.sidecar.ui.removeArtifactComment('   ');
+  win.sidecar.ui.removeArtifactComment('x'.repeat(129));
   win.sidecar.ui.openExternal('https://example.com/docs');
   win.sidecar.ui.openExternal('https://user:pass@example.com/bad');
   win.sidecar.ui.openExternal('javascript:alert(1)');
   win.sidecar.ui.connectPlugin(['alpha', 'alpha', 'BAD!', 'beta', 'gamma', 'delta', 'epsilon']);
 
   assert.deepEqual(JSON.parse(JSON.stringify(posted)), [
-    { type: 'remove-artifact-comment', payload: { id: 'note-1' } },
+    { type: 'remove-artifact-comment', payload: { id: '  note-1  ' } },
     { type: 'open-external', payload: { url: 'https://example.com/docs' } },
     { type: 'connect-plugin', payload: { pluginIds: ['alpha', 'beta', 'gamma', 'delta'] } },
   ]);
