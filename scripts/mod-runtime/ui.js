@@ -182,7 +182,23 @@
 
   // Hotkeys of the active pane's buttons, when no field has focus; modifier chords forward to host when SDK preload is absent.
   document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const target = e.target || document.activeElement;
+    const editable = Boolean(
+      target &&
+        (/^(?:INPUT|SELECT|TEXTAREA)$/i.test(target.tagName || '') ||
+          target.isContentEditable ||
+          target.getAttribute?.('role') === 'textbox')
+    );
     if (e.ctrlKey || e.metaKey || e.altKey) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        editable &&
+        /^(?:a|c|x|v|z|y|enter)$/i.test(String(e.key || ''))
+      ) {
+        return;
+      }
       if (window.parent && window.parent !== window && (!window.sidecar || window.sidecar.__fallback)) {
         window.parent.postMessage?.({
           type: 'sidecar-key-event',
@@ -200,7 +216,7 @@
       }
       return;
     }
-    if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName ?? '')) return;
+    if (editable) return;
     const btn = $('pane').querySelector(`button[data-hotkey="${CSS.escape(e.key)}"]`);
     if (btn) { e.preventDefault(); btn.click(); }
   });

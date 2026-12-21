@@ -1,6 +1,6 @@
 {
   "name": "agy-plugin-porter",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Ports Claude Code, Gemini CLI, Cursor, Roo/Kilo and Codex plugins to native Antigravity plugins.",
   "type": "module",
   "license": "MIT",
@@ -73,7 +73,7 @@
     "build:plugin": "node scripts/build-plugin.mjs"
   },
   "dependencies": {
-    "antigravity-sidecar-kit": "^1.13.0"
+    "antigravity-sidecar-kit": "^1.14.0"
   },
   "devDependencies": {
     "linkedom": "^0.18.15"

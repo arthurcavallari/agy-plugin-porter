@@ -524,3 +524,72 @@ test('2.41.3 SidecarUIView.hide_floating_composer does not cause false-positive 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('2.42.0 SidecarUIView.tab_key_params, plugin.json extensions contextProviders, and Remote Control / ConnectLocalMachine TIER_3 RPCs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'porter-242-'));
+  try {
+    mkdirSync(join(dir, 'sidecars', 'pane'), { recursive: true });
+    writeFileSync(
+      join(dir, 'plugin.json'),
+      JSON.stringify({
+        name: 'tkp-demo',
+        version: '1.0.0',
+        extensions: {
+          'com.google.antigravity': {
+            contextProviders: {
+              drive: { command: ['${PLUGIN_ROOT}/bin/drive', 'context-provider'] },
+            },
+          },
+        },
+      }),
+    );
+    writeFileSync(join(dir, 'sidecars', 'pane', 'server.mjs'), 'export const ok = 1;\n');
+    writeFileSync(
+      join(dir, 'sidecars', 'pane', 'sidecar.json'),
+      JSON.stringify({
+        command: 'node',
+        args: ['server.mjs'],
+        has_web_ui: true,
+        ui_config: {
+          views: [
+            {
+              entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
+              path: '/',
+              show_in_toolbar: true,
+              hide_floating_composer: true,
+              tab_key_params: ['doc_id'],
+            },
+          ],
+        },
+      }),
+    );
+    const res = inferTier(dir);
+    assert.equal(res.tier, 'TIER_2_LOCAL_TOOLING');
+    assert.equal(
+      res.reasons.includes('context providers: drive'),
+      true,
+      `expected context providers reason to be preserved alongside sidecars: ${JSON.stringify(res.reasons)}`,
+    );
+
+    // Remote Control pairing, TaskService, & mutating LS RPCs in sandbox.allowed_rpcs escalate to TIER_3_AGENT_CONTROL
+    for (const rpc of [
+      'MintRemoteControlPairingSecret',
+      'ConnectLocalMachine',
+      'StartPluginAuthSignIn',
+      'google.cloud.aiplatform.v1beta1.TaskService/AcquireEnvironmentControl',
+      'LanguageServerService.WriteFile',
+    ]) {
+      writeFileSync(
+        join(dir, 'sidecars', 'pane', 'sidecar.json'),
+        JSON.stringify({
+          command: 'node',
+          args: ['server.mjs'],
+          sandbox: { allowed_rpcs: [rpc] },
+        }),
+      );
+      assert.equal(inferTier(dir).tier, 'TIER_3_AGENT_CONTROL', rpc);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

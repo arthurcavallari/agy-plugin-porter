@@ -39,6 +39,7 @@ test('manifest: preserves 2.30+ metadata keys, normalizes string author, reports
     logo: 'https://x/y.png',
     keywords: ['x'],
     suggestedPrompts: ['a', '', 'b', 'c', 'd'],
+    extensions: { 'com.google.antigravity': { contextProviders: { drive: { trigger: 'drive' } } } },
     mcpServers: {},
   }, { slug: 'orig', ecosystems: ['claude'], pluginDir: tmp(), report });
   assert.deepEqual(out, {
@@ -53,9 +54,15 @@ test('manifest: preserves 2.30+ metadata keys, normalizes string author, reports
     license: 'MIT',
     suggestedPrompts: ['a', 'b', 'c'],
     themes: [{ name: 'Nord', type: 'dark', seeds: { background: '#2e3440', primary: '#88c0d0' } }],
+    extensions: { 'com.google.antigravity': { contextProviders: { drive: { trigger: 'drive' } } } },
   });
   assert.ok(report.warnings.some((w) => /dropped "keywords"/.test(w)));
   assert.ok(report.warnings.some((w) => /dropped logo/.test(w)));
+
+  const badExtReport = emptyReport();
+  const badExtOut = buildManifest({ name: 'bad-ext', extensions: ['nope'] }, { slug: 'bad-ext', ecosystems: ['claude'], pluginDir: tmp(), report: badExtReport });
+  assert.equal(badExtOut.extensions, undefined);
+  assert.ok(badExtReport.warnings.some((w) => /dropped "extensions"/.test(w)));
 });
 
 test('MCP: plugin-root variables and staging paths become ${PLUGIN_ROOT}', () => {
@@ -273,6 +280,13 @@ test('agents: Claude tools and models', () => {
   assert.deepEqual(mapClaudeModel('gemini-4-argon-high'), { tier: 'pro' });
   assert.deepEqual(mapClaudeModel('gemini-4-hydrogen-medium'), { tier: 'flash' });
   assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M526'), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('gemini-helium-high', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('gemini-helium-xhigh', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M559', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }), { tier: 'pro' });
+  assert.deepEqual(mapClaudeModel('gemini-neon-high', { catalogPath: null }), { tier: 'pro' });
+  assert.deepEqual(mapClaudeModel('tab_flash_lite_preview', { catalogPath: null }), { tier: undefined, dropped: true });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M19', { catalogPath: null }), { tier: undefined, dropped: true });
   assert.deepEqual(mapClaudeModel('inherit'), { tier: 'inherit' });
   assert.deepEqual(mapClaudeModel('gpt-5'), { tier: undefined, dropped: true });
 });
@@ -298,8 +312,10 @@ test('agents: a Roo system-prompt override is reported, not dropped silently', (
 test('agents: Claude agent file and Roo fixture modes', () => {
   const dir = tmp();
   write(dir, 'agents/self.md', '---\nname: self\ndescription: d\ntools: Read\nmodel: opus\ncolor: red\n---\nbody\n');
+  write(dir, 'agents/agy-help.md', '---\nname: agy-help\ndescription: h\ntools: Read\nmodel: gemini-helium-high\n---\nhelp\n');
   const claude = compileModes(dir, { srcDir: tmp(), ecosystems: ['claude'], slug: 'p' });
   assert.deepEqual(fm(dir, 'agents/p-self.md').data, { name: 'p-self', description: 'd', tools: ['read_file', 'view_file'], model: 'pro', subagent: true });
+  assert.deepEqual(fm(dir, 'agents/p-agy-help.md').data, { name: 'p-agy-help', description: 'h', tools: ['read_file', 'view_file'], model: 'flash', subagent: true });
   assert.ok(claude.warnings.some((w) => /dropped color/.test(w)));
 
   const roo = tmp();
@@ -1294,4 +1310,52 @@ test('regression (Final Audit #3b): inferTier enforces containmentRoot on root &
   const benignComboRes = inferTier(benignComboDir);
   assert.equal(benignComboRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(benignComboRes.reasons));
 });
+
+test('2.42.0 mode-compiler & manifest-sanitizer: tieredModelIds.pro xhigh priority and extensions contextProviders root-var rewrite', () => {
+  const catalog242 = {
+    response: {
+      tieredModelIds: {
+        flashLite: ['gemini-3.5-flash-lite'],
+        flash: ['gemini-helium-tiered-high', 'gemini-4-hydrogen-tiered-high', 'gemini-3.8-flash-tiered'],
+        pro: ['gemini-helium-tiered-xhigh', 'gemini-4-hydrogen-tiered-xhigh', 'gemini-4-neon-xhigh'],
+      },
+      models: {
+        'gemini-helium-tiered-high': { model: 'MODEL_PLACEHOLDER_M561', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-helium-tiered-xhigh': { model: 'MODEL_PLACEHOLDER_M562', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-4-hydrogen-tiered-xhigh': { model: 'MODEL_PLACEHOLDER_M531', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+      },
+    },
+  };
+  assert.equal(mapClaudeModel('gemini-helium-tiered-high', { availableModels: catalog242 }).tier, 'flash');
+  assert.equal(mapClaudeModel('gemini-helium-tiered-xhigh', { availableModels: catalog242 }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M562', { availableModels: catalog242 }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M531', { availableModels: catalog242 }).tier, 'pro');
+  // Cold fallback (no catalog) preserves pro tier for *-tiered-xhigh and M562/M531
+  assert.equal(mapClaudeModel('gemini-helium-tiered-xhigh', { catalogPath: null }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M531', { catalogPath: null }).tier, 'pro');
+
+  const pDir = tmp();
+  const rep = { warnings: [] };
+  const built = buildManifest(
+    {
+      name: 'cp-rewrite',
+      version: '1.0.0',
+      extensions: {
+        'com.google.antigravity': {
+          contextProviders: { drive: { command: ['${CLAUDE_PLUGIN_ROOT}/bin/drive', '${extensionPath}/cfg.json'] } },
+          context_providers: { dup: { command: ['${GEMINI_PLUGIN_PATH}/bin/dup'] } },
+        },
+      },
+    },
+    { slug: 'cp-rewrite', ecosystems: ['claude', 'gemini'], pluginDir: pDir, report: rep }
+  );
+  assert.deepEqual(built.extensions['com.google.antigravity'].contextProviders.drive.command, [
+    '${PLUGIN_ROOT}/bin/drive',
+    '${PLUGIN_ROOT}/cfg.json',
+  ]);
+  assert.equal(built.extensions['com.google.antigravity'].context_providers, undefined);
+  assert.ok(rep.warnings.some((w) => w.includes('context_providers')));
+});
+
 
