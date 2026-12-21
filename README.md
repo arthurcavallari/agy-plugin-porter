@@ -3,7 +3,7 @@
 <p>
   <a href="https://www.npmjs.com/package/agy-plugin-porter"><img src="https://img.shields.io/npm/v/agy-plugin-porter?logo=npm&color=cb3837" alt="npm version" height="20"></a>
   <a href="https://github.com/arthurcavallari/agy-plugin-porter/actions/workflows/test.yml"><img src="https://github.com/arthurcavallari/agy-plugin-porter/actions/workflows/test.yml/badge.svg" alt="Tests" height="20"></a>
-  <img src="https://img.shields.io/badge/Antigravity-2.0%E2%80%932.38.0-4285F4?logo=google&logoColor=white" alt="Antigravity 2.0–2.38.0" height="20">
+  <img src="https://img.shields.io/badge/Antigravity-2.0%E2%80%932.42.0-4285F4?logo=google&logoColor=white" alt="Antigravity 2.0–2.42.0" height="20">
   <img src="https://img.shields.io/node/v/agy-plugin-porter?logo=nodedotjs&logoColor=white&color=339933" alt="Node.js version" height="20">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" height="20"></a>
   <a href="https://github.com/sponsors/arthurcavallari"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub" height="20"></a>
@@ -54,7 +54,8 @@ Nothing is dropped silently.
 | Claude `hooks/hooks.json`, Gemini hooks | Native named-hook `hooks.json`. Events and tool matchers are remapped (`Bash` → `run_command`, `Edit\|Write` → …), and every handler runs through `scripts/hook-shim.mjs`. |
 | Claude/Gemini commands | Skills with a proper `name`. Claude-only frontmatter is stripped, and argument placeholders are rewritten. |
 | `.mcp.json`, inline `mcpServers`, extension MCP | `mcp_config.json`, with `${CLAUDE_PLUGIN_ROOT}` / `${extensionPath}` → `${PLUGIN_ROOT}` |
-| Claude `agents/*.md` | agy agents, with agy tool names and model tiers |
+| `plugin.json` `extensions` (e.g. `contextProviders`) | Preserved in `plugin.json`, with `${CLAUDE_PLUGIN_ROOT}` / `${GEMINI_PLUGIN_PATH}` / `${extensionPath}` and staging paths rewritten to `${PLUGIN_ROOT}` (without altering regex `uriPatterns`) |
+| Claude `agents/*.md` | agy agents, with agy tool names and tiered model IDs (including `tieredModelIds.pro` and Gemini Helium) |
 | Roo/Kilo `.roomodes` | agy agents. Tool groups are mapped, and mode rules are folded into the body. |
 | `CLAUDE.md`, `GEMINI.md`, Codex `AGENTS.md` | `rules/AGENTS.md` |
 | Cursor `.mdc` | Always-on rules, `model_decision` rules, or skills (glob-scoped and manual rules) |
@@ -96,6 +97,7 @@ Before writing the output, the porter:
 - strips Unicode tag characters (U+E0000–E007F)
 - flags `curl | sh`-style pipes, decode-and-execute patterns, encoded PowerShell, bidi controls and high-entropy strings
 - checks agy's 24 KB per-rule and 20k-token always-on rules budgets
+- scans `plugin.json` `contextProviders` / `context_providers` commands (`TIER_2_LOCAL_TOOLING`, escalating to `TIER_3_AGENT_CONTROL` on malformed shapes or paths escaping `${PLUGIN_ROOT}`) and preserves all equal-rank kit capability reasons
 
 ## The porter inside Antigravity
 
