@@ -177,7 +177,7 @@ const FALLBACK_PRELOAD_JS = `(() => {
   function normalizeHostRoutePath(raw) {
     if (typeof raw !== 'string' || raw.length === 0 || raw.length > 8192) return '';
     if (raw !== raw.trim() || !raw.startsWith('/') || raw.startsWith('//')) return '';
-    if (/[#\\\\\\x00-\\x1f\\x7f]/.test(raw)) return '';
+    if (/[?#\\\\\\x00-\\x1f\\x7f]/.test(raw)) return '';
     return raw;
   }
   window.sidecar = {
@@ -207,8 +207,8 @@ const FALLBACK_PRELOAD_JS = `(() => {
       },
       openHostRoute(path) {
         const safePath = normalizeHostRoutePath(path);
-        if (!safePath || !window.parent || window.parent === window) return Promise.resolve(false);
-        const requestId = 'mr-' + (++routeSeq);
+        if (!safePath || !window.parent || window.parent === window || typeof window.addEventListener !== 'function') return Promise.resolve(false);
+        const requestId = 'mr-' + (++routeSeq) + '-' + Math.random().toString(36).slice(2, 10);
         return new Promise((resolve) => {
           let settled = false;
           let timer = null;

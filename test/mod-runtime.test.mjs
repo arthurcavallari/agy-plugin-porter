@@ -809,7 +809,73 @@ test('2.42.0 mod-runtime FALLBACK_PRELOAD_JS exposes openHostRoute validation, h
 
   assert.equal(await win.sidecar.ui.openHostRoute('//evil.com'), false);
   assert.equal(await win.sidecar.ui.openHostRoute('/foo#bar'), false);
+  assert.equal(await win.sidecar.ui.openHostRoute('/settings?tab=1'), false);
   assert.equal(await win.sidecar.ui.openHostRoute('/customizations'), true);
   assert.equal(await win.sidecar.ui.openHostRoute('/unhandled-timeout'), false);
   assert.equal(listeners.size, 0);
+
+  // mod-runtime/ui.js does not leak Ctrl+Enter / Ctrl+A / Ctrl+C on focused editable fields as sidecar-key-event
+  const uiSrc = readFileSync(new URL('../scripts/mod-runtime/ui.js', import.meta.url), 'utf8');
+  const forwarded = [];
+  const docKeyHandlers = [];
+  const uiCtx = vm.createContext({
+    console,
+    CSS: { escape: (s) => s },
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    IntersectionObserver: class { observe() {} },
+    EventSource: function () { return { addEventListener() {}, close() {} }; },
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+    location: { search: '' },
+    document: {
+      visibilityState: 'visible',
+      documentElement: { dataset: {} },
+      addEventListener: (t, fn) => { if (t === 'keydown') docKeyHandlers.push(fn); },
+      createElement: () => ({ addEventListener() {}, replaceChildren() {}, appendChild() {}, classList: { add() {}, remove() {}, toggle() {} } }),
+      getElementById: () => ({ addEventListener() {}, replaceChildren() {}, appendChild() {}, querySelector: () => null, classList: { add() {}, remove() {}, toggle() {} } }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    window: {
+      PorterDraw: { draw() {} },
+      sidecar: { __fallback: true },
+      parent: { postMessage: (msg) => forwarded.push(msg) },
+      addEventListener() {},
+      location: { search: '' },
+    },
+  });
+  uiCtx.window.window = uiCtx.window;
+  vm.runInContext(uiSrc, uiCtx);
+  for (const fn of docKeyHandlers) {
+    fn({
+      key: 'Enter',
+      code: 'Enter',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      defaultPrevented: false,
+      isComposing: false,
+      target: { tagName: 'INPUT', isContentEditable: false },
+      preventDefault() {},
+    });
+    fn({
+      key: 'k',
+      code: 'KeyK',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      defaultPrevented: false,
+      isComposing: false,
+      target: { tagName: 'INPUT', isContentEditable: false },
+      preventDefault() {},
+    });
+  }
+  assert.equal(forwarded.some((m) => m?.payload?.key === 'Enter'), false);
+  assert.equal(forwarded.some((m) => m?.payload?.key === 'k'), true);
 });

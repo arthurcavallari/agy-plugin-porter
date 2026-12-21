@@ -283,7 +283,7 @@ test('agents: Claude tools and models', () => {
   assert.deepEqual(mapClaudeModel('gemini-helium-high', { catalogPath: null }), { tier: 'flash' });
   assert.deepEqual(mapClaudeModel('gemini-helium-xhigh', { catalogPath: null }), { tier: 'flash' });
   assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M559', { catalogPath: null }), { tier: 'flash' });
-  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }), { tier: 'pro' });
   assert.deepEqual(mapClaudeModel('gemini-neon-high', { catalogPath: null }), { tier: 'pro' });
   assert.deepEqual(mapClaudeModel('tab_flash_lite_preview', { catalogPath: null }), { tier: undefined, dropped: true });
   assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M19', { catalogPath: null }), { tier: undefined, dropped: true });
@@ -1310,4 +1310,52 @@ test('regression (Final Audit #3b): inferTier enforces containmentRoot on root &
   const benignComboRes = inferTier(benignComboDir);
   assert.equal(benignComboRes.tier, 'TIER_2_LOCAL_TOOLING', JSON.stringify(benignComboRes.reasons));
 });
+
+test('2.42.0 mode-compiler & manifest-sanitizer: tieredModelIds.pro xhigh priority and extensions contextProviders root-var rewrite', () => {
+  const catalog242 = {
+    response: {
+      tieredModelIds: {
+        flashLite: ['gemini-3.5-flash-lite'],
+        flash: ['gemini-helium-tiered-high', 'gemini-4-hydrogen-tiered-high', 'gemini-3.8-flash-tiered'],
+        pro: ['gemini-helium-tiered-xhigh', 'gemini-4-hydrogen-tiered-xhigh', 'gemini-4-neon-xhigh'],
+      },
+      models: {
+        'gemini-helium-tiered-high': { model: 'MODEL_PLACEHOLDER_M561', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-helium-tiered-xhigh': { model: 'MODEL_PLACEHOLDER_M562', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'gemini-4-hydrogen-tiered-xhigh': { model: 'MODEL_PLACEHOLDER_M531', modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+      },
+    },
+  };
+  assert.equal(mapClaudeModel('gemini-helium-tiered-high', { availableModels: catalog242 }).tier, 'flash');
+  assert.equal(mapClaudeModel('gemini-helium-tiered-xhigh', { availableModels: catalog242 }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M562', { availableModels: catalog242 }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M531', { availableModels: catalog242 }).tier, 'pro');
+  // Cold fallback (no catalog) preserves pro tier for *-tiered-xhigh and M562/M531
+  assert.equal(mapClaudeModel('gemini-helium-tiered-xhigh', { catalogPath: null }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }).tier, 'pro');
+  assert.equal(mapClaudeModel('MODEL_PLACEHOLDER_M531', { catalogPath: null }).tier, 'pro');
+
+  const pDir = tmp();
+  const rep = { warnings: [] };
+  const built = buildManifest(
+    {
+      name: 'cp-rewrite',
+      version: '1.0.0',
+      extensions: {
+        'com.google.antigravity': {
+          contextProviders: { drive: { command: ['${CLAUDE_PLUGIN_ROOT}/bin/drive', '${extensionPath}/cfg.json'] } },
+          context_providers: { dup: { command: ['${GEMINI_PLUGIN_PATH}/bin/dup'] } },
+        },
+      },
+    },
+    { slug: 'cp-rewrite', ecosystems: ['claude', 'gemini'], pluginDir: pDir, report: rep }
+  );
+  assert.deepEqual(built.extensions['com.google.antigravity'].contextProviders.drive.command, [
+    '${PLUGIN_ROOT}/bin/drive',
+    '${PLUGIN_ROOT}/cfg.json',
+  ]);
+  assert.equal(built.extensions['com.google.antigravity'].context_providers, undefined);
+  assert.ok(rep.warnings.some((w) => w.includes('context_providers')));
+});
+
 

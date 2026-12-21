@@ -565,9 +565,20 @@ test('2.42.0 SidecarUIView.tab_key_params, plugin.json extensions contextProvide
     );
     const res = inferTier(dir);
     assert.equal(res.tier, 'TIER_2_LOCAL_TOOLING');
+    assert.equal(
+      res.reasons.includes('context providers: drive'),
+      true,
+      `expected context providers reason to be preserved alongside sidecars: ${JSON.stringify(res.reasons)}`,
+    );
 
-    // Remote Control pairing & ConnectLocalMachine in sandbox.allowed_rpcs escalate to TIER_3_AGENT_CONTROL
-    for (const rpc of ['MintRemoteControlPairingSecret', 'ConnectLocalMachine', 'StartPluginAuthSignIn']) {
+    // Remote Control pairing, TaskService, & mutating LS RPCs in sandbox.allowed_rpcs escalate to TIER_3_AGENT_CONTROL
+    for (const rpc of [
+      'MintRemoteControlPairingSecret',
+      'ConnectLocalMachine',
+      'StartPluginAuthSignIn',
+      'google.cloud.aiplatform.v1beta1.TaskService/AcquireEnvironmentControl',
+      'LanguageServerService.WriteFile',
+    ]) {
       writeFileSync(
         join(dir, 'sidecars', 'pane', 'sidecar.json'),
         JSON.stringify({
