@@ -777,3 +777,39 @@ test('2.41.3 mod-runtime FALLBACK_PRELOAD_JS exposes safe removeArtifactComment,
     { type: 'connect-plugin', payload: { pluginIds: ['alpha', 'beta', 'gamma', 'delta'] } },
   ]);
 });
+
+test('2.42.0 mod-runtime FALLBACK_PRELOAD_JS exposes openHostRoute validation, handshake, and 400ms timeout', async () => {
+  const vm = await import('node:vm');
+  const serverSrc = readFileSync(new URL('../scripts/mod-runtime/server.mjs', import.meta.url), 'utf8');
+  const m = serverSrc.match(/const FALLBACK_PRELOAD_JS = `([\s\S]*?)`;/);
+  assert.ok(m, 'FALLBACK_PRELOAD_JS literal must exist');
+
+  const listeners = new Set();
+  const win = {
+    location: { search: '?conversationId=c-242' },
+    addEventListener(type, fn) { if (type === 'message') listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'message') listeners.delete(fn); },
+    parent: {
+      postMessage(msg) {
+        if (msg?.type === 'open-host-route' && msg.payload.path === '/customizations') {
+          queueMicrotask(() => {
+            for (const fn of [...listeners]) {
+              fn({
+                source: win.parent,
+                data: { type: 'open-host-route-result', payload: { requestId: msg.payload.requestId, handled: true } },
+              });
+            }
+          });
+        }
+      },
+    },
+  };
+  const code = vm.runInNewContext(`\`${m[1]}\``);
+  vm.runInNewContext(code, { window: win, location: win.location, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask });
+
+  assert.equal(await win.sidecar.ui.openHostRoute('//evil.com'), false);
+  assert.equal(await win.sidecar.ui.openHostRoute('/foo#bar'), false);
+  assert.equal(await win.sidecar.ui.openHostRoute('/customizations'), true);
+  assert.equal(await win.sidecar.ui.openHostRoute('/unhandled-timeout'), false);
+  assert.equal(listeners.size, 0);
+});

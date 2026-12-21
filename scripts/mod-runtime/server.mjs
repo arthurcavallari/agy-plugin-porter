@@ -173,6 +173,13 @@ const FALLBACK_PRELOAD_JS = `(() => {
   const p = new URLSearchParams(raw);
   const cid = (typeof cfg?.conversationId === 'string' && cfg.conversationId) || p.get('conversationId') || '';
   const pm = (msg) => { if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*'); };
+  let routeSeq = 0;
+  function normalizeHostRoutePath(raw) {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 8192) return '';
+    if (raw !== raw.trim() || !raw.startsWith('/') || raw.startsWith('//')) return '';
+    if (/[#\\\\\\x00-\\x1f\\x7f]/.test(raw)) return '';
+    return raw;
+  }
   window.sidecar = {
     __fallback: true,
     conversationId: cid,
@@ -197,6 +204,32 @@ const FALLBACK_PRELOAD_JS = `(() => {
         const list = typeof pluginIds === 'string' ? [pluginIds] : Array.isArray(pluginIds) ? pluginIds : [];
         const clean = [...new Set(list.map((s) => (typeof s === 'string' ? s.trim() : '')).filter((s) => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s)))].slice(0, 4);
         if (clean.length > 0) pm({ type: 'connect-plugin', payload: { pluginIds: clean } });
+      },
+      openHostRoute(path) {
+        const safePath = normalizeHostRoutePath(path);
+        if (!safePath || !window.parent || window.parent === window) return Promise.resolve(false);
+        const requestId = 'mr-' + (++routeSeq);
+        return new Promise((resolve) => {
+          let settled = false;
+          let timer = null;
+          const onMsg = (ev) => {
+            if (!window.parent || window.parent === window || !ev || ev.source !== window.parent) return;
+            const d = ev.data;
+            if (!d || d.type !== 'open-host-route-result' || !d.payload || d.payload.requestId !== requestId) return;
+            finish(d.payload.handled === true);
+          };
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            if (typeof window.removeEventListener === 'function') window.removeEventListener('message', onMsg);
+            if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+            resolve(Boolean(ok));
+          };
+          if (typeof window.addEventListener === 'function') window.addEventListener('message', onMsg);
+          if (typeof setTimeout === 'function') timer = setTimeout(() => finish(false), 400);
+          try { window.parent.postMessage({ type: 'open-host-route', payload: { requestId, path: safePath } }, '*'); }
+          catch { finish(false); }
+        });
       },
     },
   };

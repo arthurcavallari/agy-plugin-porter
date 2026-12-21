@@ -39,6 +39,7 @@ test('manifest: preserves 2.30+ metadata keys, normalizes string author, reports
     logo: 'https://x/y.png',
     keywords: ['x'],
     suggestedPrompts: ['a', '', 'b', 'c', 'd'],
+    extensions: { 'com.google.antigravity': { contextProviders: { drive: { trigger: 'drive' } } } },
     mcpServers: {},
   }, { slug: 'orig', ecosystems: ['claude'], pluginDir: tmp(), report });
   assert.deepEqual(out, {
@@ -53,9 +54,15 @@ test('manifest: preserves 2.30+ metadata keys, normalizes string author, reports
     license: 'MIT',
     suggestedPrompts: ['a', 'b', 'c'],
     themes: [{ name: 'Nord', type: 'dark', seeds: { background: '#2e3440', primary: '#88c0d0' } }],
+    extensions: { 'com.google.antigravity': { contextProviders: { drive: { trigger: 'drive' } } } },
   });
   assert.ok(report.warnings.some((w) => /dropped "keywords"/.test(w)));
   assert.ok(report.warnings.some((w) => /dropped logo/.test(w)));
+
+  const badExtReport = emptyReport();
+  const badExtOut = buildManifest({ name: 'bad-ext', extensions: ['nope'] }, { slug: 'bad-ext', ecosystems: ['claude'], pluginDir: tmp(), report: badExtReport });
+  assert.equal(badExtOut.extensions, undefined);
+  assert.ok(badExtReport.warnings.some((w) => /dropped "extensions"/.test(w)));
 });
 
 test('MCP: plugin-root variables and staging paths become ${PLUGIN_ROOT}', () => {
@@ -273,6 +280,13 @@ test('agents: Claude tools and models', () => {
   assert.deepEqual(mapClaudeModel('gemini-4-argon-high'), { tier: 'pro' });
   assert.deepEqual(mapClaudeModel('gemini-4-hydrogen-medium'), { tier: 'flash' });
   assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M526'), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('gemini-helium-high', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('gemini-helium-xhigh', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M559', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M562', { catalogPath: null }), { tier: 'flash' });
+  assert.deepEqual(mapClaudeModel('gemini-neon-high', { catalogPath: null }), { tier: 'pro' });
+  assert.deepEqual(mapClaudeModel('tab_flash_lite_preview', { catalogPath: null }), { tier: undefined, dropped: true });
+  assert.deepEqual(mapClaudeModel('MODEL_PLACEHOLDER_M19', { catalogPath: null }), { tier: undefined, dropped: true });
   assert.deepEqual(mapClaudeModel('inherit'), { tier: 'inherit' });
   assert.deepEqual(mapClaudeModel('gpt-5'), { tier: undefined, dropped: true });
 });
@@ -298,8 +312,10 @@ test('agents: a Roo system-prompt override is reported, not dropped silently', (
 test('agents: Claude agent file and Roo fixture modes', () => {
   const dir = tmp();
   write(dir, 'agents/self.md', '---\nname: self\ndescription: d\ntools: Read\nmodel: opus\ncolor: red\n---\nbody\n');
+  write(dir, 'agents/agy-help.md', '---\nname: agy-help\ndescription: h\ntools: Read\nmodel: gemini-helium-high\n---\nhelp\n');
   const claude = compileModes(dir, { srcDir: tmp(), ecosystems: ['claude'], slug: 'p' });
   assert.deepEqual(fm(dir, 'agents/p-self.md').data, { name: 'p-self', description: 'd', tools: ['read_file', 'view_file'], model: 'pro', subagent: true });
+  assert.deepEqual(fm(dir, 'agents/p-agy-help.md').data, { name: 'p-agy-help', description: 'h', tools: ['read_file', 'view_file'], model: 'flash', subagent: true });
   assert.ok(claude.warnings.some((w) => /dropped color/.test(w)));
 
   const roo = tmp();

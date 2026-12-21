@@ -22,10 +22,25 @@ const run = (cmd, cwd) =>
 
 try {
   const [{ filename }] = JSON.parse(run(`npm pack --json --pack-destination "${work}"`, ROOT));
+  const localKitDir = join(ROOT, 'node_modules', 'antigravity-sidecar-kit');
+  const kitFilename = existsSync(join(localKitDir, 'package.json'))
+    ? JSON.parse(run(`npm pack --ignore-scripts --json --pack-destination "${work}"`, localKitDir))[0]?.filename
+    : null;
   const app = join(work, 'app');
   mkdirSync(app);
-  writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'smoke', private: true, type: 'module' }));
-  run(`npm install --no-audit --no-fund "${join(work, filename)}"`, app);
+  writeFileSync(
+    join(app, 'package.json'),
+    JSON.stringify({
+      name: 'smoke',
+      private: true,
+      type: 'module',
+      ...(kitFilename ? { overrides: { 'antigravity-sidecar-kit': `file:../${kitFilename}` } } : {}),
+    }),
+  );
+  const targets = kitFilename
+    ? `"${join(work, kitFilename)}" "${join(work, filename)}"`
+    : `"${join(work, filename)}"`;
+  run(`npm install --no-audit --no-fund ${targets}`, app);
 
   const installed = join(app, 'node_modules', pkg.name);
   assert.equal(existsSync(join(installed, 'test')), false, 'test/ must not be published');
